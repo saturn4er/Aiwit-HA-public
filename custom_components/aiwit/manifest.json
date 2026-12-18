@@ -1,10 +1,17 @@
 {
   "domain": "aiwit",
   "name": "Aiwit / EKEN Doorbell",
+  "after_dependencies": [
+    "stream"
+  ],
   "codeowners": [
     "@steph30j"
   ],
   "config_flow": true,
+  "dependencies": [
+    "ffmpeg",
+    "network"
+  ],
   "documentation": "https://github.com/steph30j/Aiwit-HA",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/steph30j/Aiwit-HA/issues",

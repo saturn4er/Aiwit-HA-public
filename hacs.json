@@ -1,6 +1,6 @@
 {
   "name": "Aiwit / EKEN Doorbell",
-  "homeassistant": "2024.1.0",
+  "homeassistant": "2024.12.0",
   "render_readme": true,
   "hide_default_branch": false
 }

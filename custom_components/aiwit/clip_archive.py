@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,35 @@ def _clip_items(data: dict[str, Any]) -> list[dict[str, Any]]:
     content = data.get("content")
     items = content.get("items") if isinstance(content, dict) else content
     return [c for c in (items or []) if isinstance(c, dict) and c.get("fileName")]
+
+
+def find_latest_pk(
+    client: AiwitClient, device_udids: list[str], now: datetime, days: int = 7
+) -> str | None:
+    """Return the media key of the newest clip of the last days, if there is one.
+
+    ``now`` is an aware datetime in the Home Assistant timezone.
+    """
+    # Clips are filed by day, in local time or in UTC: look at both.
+    latest = max(now.date(), now.astimezone(timezone.utc).date())
+    for offset in range(days + 1):
+        day = (latest - timedelta(days=offset)).strftime("%Y%m%d")
+        clips = [
+            clip
+            for udid in device_udids
+            for clip in _clip_items(client.list_clips(udid, day))
+        ]
+        clips.sort(key=lambda c: Path(str(c["fileName"])).name, reverse=True)
+        for clip in clips:
+            pk = str(clip.get("pk") or "")
+            if is_valid_pk(pk):
+                return pk
+    return None
+
+
+def is_valid_pk(pk: str) -> bool:
+    """Tell whether pk is usable as an AES-128 key: 16 printable ASCII characters."""
+    return len(pk) == 16 and pk.isascii() and pk.isprintable()
 
 
 def _find_event_clip(
@@ -185,7 +214,7 @@ def _do_download_and_convert(
         raise RuntimeError(msg)
 
     try:
-        _LOGGER.info(
+        _LOGGER.debug(
             "Aiwit: download clip %s bucket=%s endpoint=%s pk=%s…",
             file_name,
             bucket,
@@ -204,7 +233,6 @@ def _do_download_and_convert(
             # Keep raw for offline debug
             ts2_debug = day_dir / f"{safe_stem}.ts2"
             ts2_debug.write_bytes(raw)
-            (day_dir / f"{safe_stem}.ts2.pk").write_text(pk, encoding="ascii")
             raise RuntimeError(
                 f"Decrypt produced little H.264 ({len(h264)} B) — ts2 saved for debug"
             )
@@ -239,7 +267,7 @@ def _do_download_and_convert(
 
     except Exception as err:
         err_path.write_text(
-            f"{type(err).__name__}: {err}\nfileName={file_name}\npk={pk}\n",
+            f"{type(err).__name__}: {err}\nfileName={file_name}\n",
             encoding="utf-8",
         )
         _LOGGER.exception("Aiwit: archive failed for %s", file_name)

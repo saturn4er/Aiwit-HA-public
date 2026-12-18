@@ -8,6 +8,9 @@ Unofficial integration for **Aiwit / EKEN** video doorbells (API `api.v2.gdxp.co
 
 Inspired by [cloudedge-ha](https://github.com/fradaloisio/cloudedge-ha).
 
+**Recommended setup: [full-local, without an Aiwit account](#full-local-mode-live-view).** The
+camera talks to Home Assistant only, and you get a live view.
+
 > **Personal use only** with your own account and device. Protocol is not publicly documented by the vendor.
 
 ## Features
@@ -24,6 +27,7 @@ Inspired by [cloudedge-ha](https://github.com/fradaloisio/cloudedge-ha).
 | PIR level | `sensor` | Raw PIR property (diagnostic, read-only, calibrated: 10=Low/5=Standard/1=High) |
 | Humanoid detection level | `sensor` | Raw nn_sens property (diagnostic, read-only) |
 | Ring volume | `sensor` | Device ring volume % |
+| Ring volume | `number` | Slider 0-100 %, see [Ring volume](#ring-volume) |
 | Firmware | `sensor` | Firmware version (+ MCU / MAC attrs) |
 | Refresh | `button` | Wake device + pull status (like CloudEdge) |
 | Test image fetch | `button` | Manually trigger a thumbnail fetch (diagnostic, no delay) |
@@ -32,8 +36,9 @@ Inspired by [cloudedge-ha](https://github.com/fradaloisio/cloudedge-ha).
 | Humanoid detection | `select` | `nn_sens` property, 4 options incl. Off, **unconfirmed mapping**, **disabled by default** — see below |
 | Motion detection | `switch` | `motion_enable` property, same master-account caveat, **disabled by default** |
 | Human detection | `switch` | `nn_label` property (on/off). Writes need a master account |
+| Live view | `camera` | Live video, through the [vendor cloud](#live-view-through-the-cloud) or in [full-local mode](#full-local-mode-live-view) |
 
-Events come from the **realtime TCP socket**. Ring stays `on` ~5s, Motion ~30s, then auto-resets.
+Events come from the **realtime TCP socket**, or from the camera itself in full-local mode. Ring stays `on` ~5s, Motion ~30s, then auto-resets.
 
 ### Detection types
 
@@ -117,9 +122,183 @@ Requires clips to actually exist server-side for that day (cloud storage
 subscription and/or a trial must be active on the account — an empty
 `items`/`item_count: 0` response means nothing to fetch, not a bug).
 
-**Not yet available:** live video stream (P2P channel is natively
-encrypted inside `libVCTP2P.so` — see project history for the reverse
-engineering dead-end reached there), full cloud clip playback.
+**Not yet available:** full cloud clip playback.
+
+## Ring volume
+
+The *Ring volume* slider shows the value that the camera reported last, and changes only once
+the camera has confirmed the new one. If it does not, Home Assistant shows an error. While you
+drag the slider only the last value counts.
+
+- **Cloud:** the cloud wakes a sleeping camera for about 2 seconds to apply the change.
+- **Full-local:** a sleeping camera is not woken. The new value waits in the `pending_volume`
+  attribute and is sent when the camera wakes up the next time, for example for a ring or
+  motion. A notification tells you if it fails. A restart of Home Assistant discards a waiting
+  value.
+
+## Live view through the cloud
+
+An entry with an Aiwit account has a `camera` entity that shows the live video the way the
+phone app does: the camera sends it to the vendor's relay, and Home Assistant fetches it from
+there. It needs no change on the router and no open port. Sound and talk-back are not
+supported.
+
+- Opening the view wakes the camera; the picture appears after about 3 to 5 seconds. Still
+  images never wake it.
+- The camera is sent back to sleep 30 seconds after the last viewer has left, and after a
+  watch limit of 10 minutes even if a view is still open. The notes in
+  [Live view and battery](#live-view-and-battery) apply here too.
+- The stream is only reachable from Home Assistant itself.
+- Video that the vendor's relay loses on the way shows as a short freeze until the next key
+  frame.
+- The battery level arrives only from an awake camera: after a start of Home Assistant, after
+  *Refresh*, and during a live view.
+
+If a repair message says that the account does not have the camera, share the camera with that
+account in the Aiwit app and reload the integration. Shared cameras work like your own.
+
+## Full-local mode (live view)
+
+The first setup step offers two ways:
+
+- **Full-local, no account** (recommended): Home Assistant replaces the vendor cloud for the
+  camera. The camera sends its video straight to Home Assistant, which exposes it as a
+  `camera` entity. Ring, motion, battery, Wi-Fi signal and connection come directly from the
+  camera. The integration never contacts the vendor cloud.
+- **Aiwit account (cloud)**: events, thumbnails and clips come from the vendor cloud. Such an
+  entry can also run in full-local mode: *Configure* → *Mode*.
+
+> **Status: experimental.** On a real camera, one DNS record is enough to bring it to Home
+> Assistant, and events, battery and remote wake work. With the `device_check` answer of this
+> version the camera **restarts a few seconds after the video starts**. A changed answer gave
+> more than a minute of clean video in a first test; it is not part of this version yet.
+> Live view through the vendor cloud does not have this problem.
+
+### Read this before enabling it
+
+- The camera shows as **offline in the phone app**.
+- **Cloud recording stops**: no clips and no thumbnails for new events. The
+  `aiwit_thumbnail_ready` event is not fired and `aiwit.archive_event_clip` only finds
+  clips recorded earlier.
+- Your router must send the camera to Home Assistant (step 3 below).
+
+### Setup
+
+1. Give Home Assistant a fixed IP address.
+2. *Settings → Devices & services → Add integration → Aiwit / EKEN Doorbell*, choose
+   **Full-local, no account**, read the warning, check the settings and confirm:
+
+   | Setting | Default | Description |
+   |---------|---------|-------------|
+   | IP address of Home Assistant | detected | Address the camera can reach |
+   | Run the DNS server | on | Turn it off with a static DNS record on the router (step 3, first option) |
+   | Upstream DNS server | `1.1.1.1` | Only for the DNS server: receives every other DNS query. Neither Home Assistant itself nor a router that forwards its queries to Home Assistant |
+   | Control host of the camera | `api.gdxp.com` | The only name answered locally |
+   | Media key (`pk`) | | 16 characters, see [below](#media-key) |
+   | RTSP port | `8654` | Port of the local video stream |
+   | Expose the RTSP stream on the local network | off | Needed only to watch from another device; the stream has **no password** |
+   | Watch limit | `10` | Minutes of continuous viewing after which the camera goes back to sleep, `0` = unlimited |
+
+3. Send the camera to Home Assistant, in one of two ways:
+
+   - **One static DNS record on the router** (recommended): `api.gdxp.com` → IP address of
+     Home Assistant. Nothing else in your network depends on Home Assistant, and port 53 is
+     not needed: turn *Run the DNS server* off.
+   - **The built-in DNS server**, if your router has no static DNS records: in its DHCP
+     settings, set the DNS server to the IP address of Home Assistant, as the only one: with
+     a second one the camera may bypass Home Assistant. If possible, set it for the camera
+     only: **when Home Assistant is down, DNS is down too** for every client that uses it.
+
+4. If you redirected the camera with NAT rules on the router for earlier tests, remove them:
+   they conflict with the DNS setting.
+5. **Restart the camera** (not a factory reset). It keeps using the server addresses it has
+   stored, for minutes even if they do not answer, and a button press does not make it ask
+   for new ones.
+6. The first camera that registers is **paired**: a notification shows its UID, and every
+   other camera is refused. To replace it: *Configure* → *Full-local settings* → *Forget the
+   paired camera*. An entry with an Aiwit account that has exactly one camera expects that
+   camera from the start; the same option lets it pair another one.
+
+#### Media key
+
+The video is encrypted with the media key (`pk`) of your account. It comes with every cloud
+clip, so you need the account once to read it:
+
+1. Add the integration with your Aiwit account and wait until the camera appears.
+2. *Configure*, select the full-local mode and leave the media key empty: it is read from the
+   newest cloud clip of the last 7 days.
+3. Either keep this entry, or copy the value of `pk` from
+   `<config>/.storage/core.config_entries`, delete the entry and add the integration again
+   without an account.
+
+Treat the key like a password.
+
+The phone app uses another host name (`api.v2.gdxp.com`), which is forwarded as usual.
+
+### Live view and battery
+
+The doorbell runs on battery and sleeps between events.
+
+- **Opening the live view wakes the camera.** From sleep, the picture can take up to about
+  20 seconds. After a ring or motion the camera is already awake and the picture comes
+  faster.
+- The view waits while the camera wakes up. If it shows an error, open it again once the
+  camera is awake.
+- **Watching drains the battery**: the camera stays awake as long as someone watches. It is
+  sent back to sleep after 30 seconds without a viewer (Home Assistant itself keeps a closed
+  view open for about 30 seconds more), and after the *watch limit*
+  (10 minutes by default) even if the view is still open. To watch longer, close every view
+  for at least two minutes and open it again. A ring or motion is always shown.
+- Still images, such as dashboard thumbnails, never wake the camera: they show the last
+  image received.
+- **A dashboard left open on the live view keeps the camera awake** until the watch limit is
+  reached. Every later ring or motion starts the limit again. With the limit set to `0` the
+  camera stays awake, and is woken again if the stream drops, until the dashboard is closed.
+- Anything that keeps the stream open keeps the camera awake. Do not enable *Preload camera
+  stream* for this camera, and do not connect a permanent recorder (NVR) to the RTSP port.
+
+### Ports
+
+Home Assistant must be able to listen on these ports (in Docker: `network_mode: host`)
+and the camera must be able to reach them:
+
+| Port | Use |
+|------|-----|
+| 53 | DNS, only with the built-in DNS server |
+| 8100/tcp, 8888/tcp | Camera registration and commands |
+| 25050/udp, 17051/udp, 37051/udp | Camera keepalive and session |
+| 34038/udp, 33423/udp, 39037/udp | Video, audio, speaker |
+| 8654/tcp | RTSP stream (configurable), reachable only from Home Assistant itself by default |
+
+If one of them is taken or not permitted, no port stays open, the integration reports
+which one and Home Assistant retries. Port 53 is typically taken by AdGuard Home, Pi-hole,
+dnsmasq or `systemd-resolved` on the same machine: add the static record there and turn
+*Run the DNS server* off.
+
+The RTSP stream has **no password**. It listens on `127.0.0.1` unless you expose it on the
+local network in the settings; anyone on that network can then watch. Never forward these
+ports from the internet.
+
+### Limitations
+
+- Without an account there is no thumbnail, no *Refresh* and *Test image fetch* button and no
+  detection setting, and `aiwit.archive_event_clip` fails with an error. With an account they
+  exist, but have no effect on a camera served locally.
+- Video only, no sound and no two-way audio.
+- One camera per Home Assistant instance.
+- A camera belongs to one entry. You can have an entry with an account next to one without,
+  but the second entry does not serve a camera that the first one has: a repair issue names
+  the camera. To change its mode use *Configure* → *Mode* on the existing entry, or remove
+  that entry.
+- The live view uses the `stream` integration, part of `default_config`.
+
+### Going back to cloud mode
+
+1. Remove the static DNS record, or restore the previous DNS server in your router.
+2. *Configure* → select the cloud. An entry without an account asks for the account and the
+   client keys. All ports are released without restarting Home Assistant, and the live view
+   comes through the cloud.
+3. Restart the camera.
 
 ## Thumbnails in automations
 
@@ -207,7 +386,7 @@ The integration bundles the supplied `aiwit_ts2_decode.py` decoder and relies on
 
 See `CHANGELOG.md` for the complete release history.
 
-## Client keys (required)
+## Client keys (required with an Aiwit account)
 
 The Aiwit/EKEN cloud expects two fixed client keys that are embedded in the
 official app. They belong to the vendor, so **this repository does not ship
@@ -247,9 +426,13 @@ vendor's terms.
 1. Copy `custom_components/aiwit` into your HA `config/custom_components/` folder.
 2. Restart Home Assistant.
 3. Settings → Devices & services → **Add integration** → **Aiwit / EKEN Doorbell**.
-4. Enter email + password used in the Aiwit/EKEN app, plus the two **client keys** (see above).
+4. Choose **Full-local, no account** (see [full-local mode](#full-local-mode-live-view)), or
+   **Aiwit account (cloud)** and enter the email + password used in the Aiwit/EKEN app, plus
+   the two **client keys** (see above).
 
 ### HACS (custom repository)
+
+Needs Home Assistant 2024.12 or later.
 
 1. In HACS → menu ⋮ (top right) → **Custom repositories**.
 2. Paste the repository URL (`https://github.com/steph30j/Aiwit-HA`), category **Integration**.

@@ -1,0 +1,373 @@
+"""Server lifecycle and routing of the camera messages."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import errno
+import socket
+from unittest.mock import patch
+
+from conftest import ENTRY_DATA, HA_IP, LOCAL_OPTIONS, PK, UID, make_entry, setup
+import fakes
+from homeassistant.components.persistent_notification import (
+    _async_get_or_create_notifications as async_get_notifications,
+)
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.util import dt as dt_util
+import pytest
+from pytest_homeassistant_custom_component.common import (
+    async_capture_events,
+    async_fire_time_changed,
+)
+
+from custom_components.aiwit.const import DOMAIN
+from custom_components.aiwit.coordinator import normalize_local_properties
+from custom_components.aiwit.local.manager import find_blocked_ports
+
+OTHER_UID = "EKDB_00000000-0000-0000-0000-000000000001"
+
+
+def add_device(hass, entry, uid: str = UID) -> None:
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, uid)}
+    )
+
+
+async def settle(hass, seconds: float = 1) -> None:
+    """Let the callbacks of the client and the debounced refresh of the coordinator run."""
+    for _ in range(3):
+        await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    await hass.async_block_till_done()
+
+
+def state(hass, platform: str, key: str, uid: str = UID) -> str | None:
+    entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{uid}_{key}")
+    current = hass.states.get(entity_id) if entity_id else None
+    return current.state if current else None
+
+
+def callbacks() -> dict:
+    return fakes.ControlServer.last().kwargs
+
+
+async def test_cloud_mode_starts_no_server(hass, cloud) -> None:
+    entry = make_entry()
+    assert await setup(hass, entry)
+    assert fakes.FakeServer.created == []
+    cloud["start"].assert_called_once()
+    assert hass.data[DOMAIN][entry.entry_id]["local"] is None
+
+
+async def test_servers_get_the_settings(hass) -> None:
+    assert await setup(hass, make_entry(LOCAL_OPTIONS))
+    dns = fakes.DnsServer.last().kwargs
+    assert dns["spoof_host"] == "api.gdxp.com"
+    assert dns["answer_ip"] == HA_IP
+    assert dns["upstream"] == "1.1.1.1"
+    assert fakes.ControlServer.last().args[0] == fakes.ServerConfig(
+        advertise_ip=HA_IP, pk=PK
+    )
+    assert fakes.MediaReceiver.last().kwargs["pk"] == PK.encode()
+    rtsp = dict(fakes.RtspServer.last().kwargs)
+    assert callable(rtsp.pop("on_demand"))
+    assert rtsp == {"host": "127.0.0.1", "port": 8654, "path": "/aiwit"}
+
+
+async def test_unload_and_stop_release_the_ports(hass) -> None:
+    entry = make_entry(LOCAL_OPTIONS)
+    await setup(hass, entry)
+    assert fakes.FakeServer.running_types() == fakes.ALL_SERVERS
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert fakes.FakeServer.running_types() == set()
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    assert fakes.FakeServer.running_types() == fakes.ALL_SERVERS
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+    assert fakes.FakeServer.running_types() == set()
+
+
+@pytest.mark.parametrize(
+    ("server", "error", "port"),
+    [
+        (fakes.DnsServer, PermissionError(errno.EACCES, "Permission denied"), "53/udp"),
+        (fakes.ControlServer, OSError(errno.EADDRINUSE, "in use"), "8888/tcp"),
+        (fakes.MediaReceiver, OSError(errno.EADDRINUSE, "in use"), "34038/udp"),
+        (fakes.RtspServer, OSError(errno.EADDRINUSE, "in use"), "8654/tcp"),
+    ],
+)
+async def test_start_failure_stops_everything_and_retries(
+    hass, cloud, server, error, port
+) -> None:
+    fakes.FakeServer.start_error[server] = error
+    entry = make_entry(LOCAL_OPTIONS)
+    with patch(
+        "custom_components.aiwit.local.manager.find_blocked_ports", return_value=[port]
+    ) as find:
+        assert not await setup(hass, entry)
+    assert port in find.call_args.args[0]
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert f"cannot listen on port {port}:" in entry.reason
+    assert fakes.FakeServer.running_types() == set()
+    cloud["start"].assert_not_called()
+
+    fakes.FakeServer.start_error.clear()
+    await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.state is ConfigEntryState.LOADED
+
+
+def test_find_blocked_ports(socket_enabled) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+        taken.bind(("0.0.0.0", 0))
+        port = taken.getsockname()[1]
+        assert find_blocked_ports([f"{port}/udp", f"{port}/tcp"]) == [f"{port}/udp"]
+
+
+async def test_one_entry_at_a_time(hass) -> None:
+    first = make_entry(LOCAL_OPTIONS)
+    second = make_entry(LOCAL_OPTIONS, unique_id="other@example.com")
+    await setup(hass, first)
+    assert not await setup(hass, second)
+    assert second.state is ConfigEntryState.SETUP_RETRY
+    assert fakes.FakeServer.running_types() == fakes.ALL_SERVERS
+
+    await hass.config_entries.async_unload(first.entry_id)
+    await hass.config_entries.async_reload(second.entry_id)
+    assert second.state is ConfigEntryState.LOADED
+
+
+@pytest.mark.parametrize(
+    ("wakeup_type", "key", "event_type"),
+    [("RING", "ring", "ring"), ("PIR", "motion", "pir")],
+)
+async def test_wakeup_becomes_event(hass, cloud, wakeup_type, key, event_type) -> None:
+    events = async_capture_events(hass, "aiwit_event")
+    await setup(hass, make_entry(LOCAL_OPTIONS))
+    callbacks()["on_hello"](fakes.CameraHello(UID, wakeup_type, "1.2.3", "00:00"))
+    await settle(hass)
+
+    assert [e.data["event_type"] for e in events] == [event_type]
+    assert events[0].data["device_udid"] == UID
+    assert state(hass, "binary_sensor", key) == "on"
+    assert state(hass, "sensor", "online") == "online"
+    assert state(hass, "sensor", "firmware") == "1.2.3"
+
+    await settle(hass, 60)
+    assert state(hass, "binary_sensor", key) == "off"
+    cloud["thumbnail"].assert_not_called()
+
+
+async def test_other_wakeup_only_brings_the_camera_online(hass) -> None:
+    events = async_capture_events(hass, "aiwit_event")
+    await setup(hass, make_entry(LOCAL_OPTIONS))
+    callbacks()["on_hello"](fakes.CameraHello(UID, "WIFI"))
+    await settle(hass)
+    assert events == []
+    assert state(hass, "sensor", "online") == "online"
+
+
+async def test_telemetry_and_disconnect(hass) -> None:
+    await setup(hass, make_entry(LOCAL_OPTIONS))
+    callbacks()["on_hello"](fakes.CameraHello(UID, None))
+    callbacks()["on_properties"](
+        UID, {"wifi": -62, "battery_level": 0x0264, "PIR": 256, "ring_volume": 55}
+    )
+    await settle(hass)
+    assert state(hass, "sensor", "rssi") == "-62"
+    assert state(hass, "sensor", "battery") == "100"
+    assert state(hass, "binary_sensor", "charging") == "on"
+    assert state(hass, "sensor", "pir_level") == "1"
+    assert state(hass, "sensor", "ring_volume") == "55"
+
+    callbacks()["on_disconnect"](UID)
+    await settle(hass)
+    assert state(hass, "sensor", "online") == "offline"
+    assert state(hass, "sensor", "battery") == "100"
+
+
+async def test_cloud_does_not_override_the_local_state(hass) -> None:
+    entry = make_entry(LOCAL_OPTIONS)
+    await setup(hass, entry)
+    client = hass.data[DOMAIN][entry.entry_id]["client"]
+    callbacks()["on_hello"](fakes.CameraHello(UID, None, raw={"battery_level": 80}))
+    client.known_devices.append(UID)
+    client.on_device_info(UID, {"battery_percent": 10})
+    client.on_disconnected()
+    await settle(hass)
+    assert state(hass, "sensor", "online") == "online"
+    assert state(hass, "sensor", "battery") == "80"
+
+    callbacks()["on_disconnect"](UID)
+    client.on_connected()
+    client.on_state(UID, {"state": 1})
+    await settle(hass)
+    assert state(hass, "sensor", "online") == "offline"
+
+
+async def test_thumbnail_is_never_fetched_for_the_local_camera(hass, cloud) -> None:
+    entry = make_entry(LOCAL_OPTIONS, data={**ENTRY_DATA, "local_udid": UID})
+    await setup(hass, entry)
+    client = hass.data[DOMAIN][entry.entry_id]["client"]
+    client.on_ring(UID, {})
+    client.on_pir(OTHER_UID, {})
+    with (
+        patch("custom_components.aiwit.coordinator.THUMBNAIL_FETCH_DELAY", 0),
+        patch("custom_components.aiwit.coordinator.THUMBNAIL_RETRY_DELAY", 0),
+    ):
+        await settle(hass)
+    assert {call.args[0] for call in cloud["thumbnail"].call_args_list} == {OTHER_UID}
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), "x", None, [], 1e300])
+@pytest.mark.parametrize(
+    "key", ["battery_level", "rssi", "wifi", "PIR", "nn_sens", "nn_label", "ring_volume"]
+)
+async def test_bad_property_never_costs_the_ring(hass, key, value) -> None:
+    events = async_capture_events(hass, "aiwit_event")
+    await setup(hass, make_entry(LOCAL_OPTIONS))
+    callbacks()["on_hello"](fakes.CameraHello(UID, "RING", raw={key: value}))
+    callbacks()["on_properties"](UID, {key: value, "ssid": "home"})
+    await settle(hass)
+    assert [e.data["event_type"] for e in events] == ["ring"]
+    assert state(hass, "binary_sensor", "ring") == "on"
+    assert state(hass, "sensor", "ssid") == "home"
+
+
+async def test_ring_is_handled_before_the_properties(hass) -> None:
+    events = async_capture_events(hass, "aiwit_event")
+    await setup(hass, make_entry(LOCAL_OPTIONS))
+    with (
+        patch(
+            "custom_components.aiwit.coordinator.normalize_local_properties",
+            side_effect=ValueError,
+        ),
+        pytest.raises(ValueError),
+    ):
+        callbacks()["on_hello"](fakes.CameraHello(UID, "RING"))
+    await settle(hass)
+    assert [e.data["event_type"] for e in events] == ["ring"]
+    assert state(hass, "binary_sensor", "ring") == "on"
+
+
+async def test_idle_coordinator_pushes_nothing(hass) -> None:
+    entry = make_entry(LOCAL_OPTIONS)
+    await setup(hass, entry)
+    await settle(hass)
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    with patch.object(coordinator, "async_set_updated_data") as push:
+        for seconds in range(2, 6):
+            await settle(hass, seconds)
+    push.assert_not_called()
+
+
+async def test_first_camera_is_paired_and_stored(hass) -> None:
+    notifications = async_get_notifications(hass)
+    entry = make_entry(LOCAL_OPTIONS)
+    await setup(hass, entry)
+    assert callbacks()["expected_uid"] is None
+    callbacks()["on_hello"](fakes.CameraHello(UID, None))
+    assert entry.data["local_udid"] == UID
+    assert [UID in n["message"] for n in notifications.values()] == [True]
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    assert callbacks()["expected_uid"] == UID
+    callbacks()["on_hello"](fakes.CameraHello(OTHER_UID, "RING"))
+    assert entry.data["local_udid"] == UID
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_only_camera_of_the_account_is_expected(hass, count) -> None:
+    entry = make_entry(LOCAL_OPTIONS)
+    entry.add_to_hass(hass)
+    for uid in (UID, OTHER_UID)[:count]:
+        add_device(hass, entry, uid)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert callbacks()["expected_uid"] == (UID if count == 1 else None)
+    callbacks()["on_hello"](fakes.CameraHello(UID, None))
+    assert entry.data["local_udid"] == UID
+    assert len(async_get_notifications(hass)) == count - 1
+
+
+async def test_forgotten_camera_is_not_expected_again(hass) -> None:
+    entry = make_entry(LOCAL_OPTIONS, data={**ENTRY_DATA, "local_udid": None})
+    entry.add_to_hass(hass)
+    add_device(hass, entry)
+    await hass.config_entries.async_setup(entry.entry_id)
+    assert callbacks()["expected_uid"] is None
+    callbacks()["on_hello"](fakes.CameraHello(OTHER_UID, None))
+    assert entry.data["local_udid"] == OTHER_UID
+
+
+async def test_entry_without_a_client_drops_the_cloud_entities(hass) -> None:
+    entry = make_entry(LOCAL_OPTIONS, data={"local_udid": UID})
+    other = make_entry()
+    entry.add_to_hass(hass)
+    other.add_to_hass(hass)
+    registry = er.async_get(hass)
+    domains = {"button", "select", "switch", "image"}
+    for domain in domains:
+        for owner, uid in ((entry, UID), (other, OTHER_UID)):
+            registry.async_get_or_create(
+                domain, DOMAIN, f"{uid}_old", config_entry=owner
+            )
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    def _domains(owner) -> set[str]:
+        entities = er.async_entries_for_config_entry(registry, owner.entry_id)
+        return {entity.domain for entity in entities}
+
+    assert _domains(entry) == {"binary_sensor", "sensor", "camera", "number"}
+    assert _domains(other) >= domains
+
+
+async def test_dns_server_is_optional(hass) -> None:
+    await setup(hass, make_entry({**LOCAL_OPTIONS, "dns_server": False}))
+    assert fakes.FakeServer.running_types() == fakes.ALL_SERVERS - {fakes.DnsServer}
+
+
+async def test_second_camera_is_ignored(hass, caplog) -> None:
+    entry = make_entry(LOCAL_OPTIONS)
+    await setup(hass, entry)
+    callbacks()["on_hello"](fakes.CameraHello(UID, None))
+    callbacks()["on_hello"](fakes.CameraHello(OTHER_UID, "RING"))
+    callbacks()["on_properties"](OTHER_UID, {"battery_level": 5})
+    callbacks()["on_disconnect"](OTHER_UID)
+    await settle(hass)
+    assert set(hass.data[DOMAIN][entry.entry_id]["coordinator"].devices) == {UID}
+    assert "one camera only" in caplog.text
+
+
+async def test_camera_known_only_locally_survives_a_restart(hass, cloud) -> None:
+    """No client keys and no cloud at all."""
+    data = {**ENTRY_DATA, "login_sign_key": "", "socket_key": ""}
+    entry = make_entry(LOCAL_OPTIONS, data=data)
+    assert await setup(hass, entry)
+    cloud["start"].assert_not_called()
+    callbacks()["on_hello"](fakes.CameraHello(UID, None))
+    await settle(hass)
+    assert entry.data["local_udid"] == UID
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert state(hass, "sensor", "online") == "offline"
+    assert state(hass, "binary_sensor", "ring") == "off"
+    assert state(hass, "camera", "camera") == "idle"
+
+
+def test_normalize_accepts_the_category_list() -> None:
+    assert normalize_local_properties(
+        {
+            "what": 1,
+            "properties": [
+                {"category": "wifi", "value": -70},
+                {"category": "battery_level", "value": 255},
+                {"category": "PIR", "value": "bad"},
+                "bad",
+            ],
+        }
+    ) == {"what": 1, "rssi": -70, "battery_percent": None, "battery_charging": False}

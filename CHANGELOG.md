@@ -2,6 +2,52 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Added
+- **Ring volume control**: a `number` slider in both modes that shows only what the camera
+  confirmed. The ring volume sensor stays.
+- **Live view through the vendor cloud**: entries with an Aiwit account have a `camera` entity
+  too. Home Assistant watches through the vendor's relay, wakes the camera only for a viewer
+  and applies the same 30 s release and watch limit as the full-local mode. No router change.
+- A repair message when the Aiwit account of an entry does not have its camera, for example
+  after the account was changed.
+- The battery level in cloud mode: the camera is asked for it when it is awake. A camera that does
+  not answer after a start is woken again after 1, 5 and 15 minutes, unless somebody watches it.
+- **Setup without an Aiwit account**: the first setup step offers *Full-local, no account*.
+  Such an entry never contacts the vendor cloud.
+- **Full-local mode**: Home Assistant replaces the vendor cloud for the camera and provides a
+  live view (`camera` entity, RTSP). Ring/PIR events, battery and Wi-Fi signal come directly
+  from the camera. Opening the live view wakes the camera, which goes back to sleep after
+  30 s without a viewer. A *watch limit* (10 minutes by default) sends it to sleep even if a
+  view stays open; every ring or motion starts it anew. Entries with an account select the
+  mode in *Configure* → *Mode*. See the README for the setup and the limitations.
+- The first camera that registers in full-local mode is paired, every other one is refused.
+  *Forget the paired camera* in the options opens the pairing again, also for the only camera
+  of an account.
+- A camera belongs to one Aiwit entry. Another entry that meets it does not serve it and
+  reports it as a repair issue.
+- The built-in DNS server is optional: one static DNS record on the router does the same.
+- The media key (`pk`) needed by this mode is entered by hand or, with an account, read from
+  the newest cloud clip.
+
+### Changed
+- Home Assistant 2024.12 or later is required.
+
+### Fixed
+- Cameras shared with the Aiwit account are found: the camera list comes from the cloud's REST API
+  as well, and is read again every 10 minutes.
+- Home Assistant no longer ends its own cloud session: work of an unloaded entry is cancelled, a
+  stopped client never contacts the cloud again, and rejected requests share one new login, at
+  most one every 2 minutes. A reconnect keeps a session that is still valid.
+- The thumbnail directory was lost as soon as the options form was closed: the
+  options were replaced by an empty set.
+- Saving the options reloads the integration at most once.
+- Every entity was refreshed twice a second for ever, even when nothing changed.
+- A failed clip archive no longer writes the media key (`pk`) to disk, and its first
+  characters are logged at debug level only. Existing `*.ts2.pk` and `*.error.txt` files
+  in the archive folder may contain the key: you can delete them.
+
 ## [0.7.14]
 
 ### Fixed

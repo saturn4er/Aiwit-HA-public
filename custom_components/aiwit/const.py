@@ -10,6 +10,23 @@ CONF_UDID = "udid"
 CONF_LOGIN_SIGN_KEY = "login_sign_key"
 CONF_SOCKET_KEY = "socket_key"
 CONF_THUMBNAIL_PATH = "thumbnail_path"
+CONF_MODE = "mode"
+MODE_CLOUD = "cloud"
+MODE_FULL_LOCAL = "full_local"
+CONF_ADVERTISE_IP = "advertise_ip"
+CONF_UPSTREAM_DNS = "upstream_dns"
+CONF_CAMERA_HOST = "camera_host"
+CONF_PK = "pk"  # account media key: never logged
+CONF_RTSP_PORT = "rtsp_port"
+CONF_RTSP_LAN = "rtsp_lan"
+CONF_MAX_WATCH_MINUTES = "max_watch_minutes"  # 0 = unlimited
+CONF_DNS_SERVER = "dns_server"
+CONF_LOCAL_UDID = "local_udid"  # paired camera of the full-local mode
+
+DEFAULT_UPSTREAM_DNS = "1.1.1.1"
+DEFAULT_CAMERA_HOST = "api.gdxp.com"
+DEFAULT_RTSP_PORT = 8654
+DEFAULT_MAX_WATCH_MINUTES = 10
 
 DEFAULT_NAME = "Aiwit Doorbell"
 DEFAULT_SCAN_INTERVAL = 60  # not used for push events, only for reconnect watchdog
@@ -26,6 +43,10 @@ SENSOR_ONLINE = "online"
 
 # Event auto-off delay (seconds) — ring/motion stay ON briefly then OFF
 RING_OFF_DELAY = 5
+# A sleeping camera first has to be woken by the cloud.
+RING_VOLUME_TIMEOUT = 20
+# Seconds after the start at which a camera that has not reported yet is woken again.
+STATUS_RETRY_DELAYS = (60, 300, 900)
 MOTION_OFF_DELAY = 30
 
 # Délai avant d'aller chercher la vignette du clip après un event ring/PIR,

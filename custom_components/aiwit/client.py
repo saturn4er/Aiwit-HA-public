@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timedelta, timezone
 import uuid
 from email.utils import formatdate
+from urllib.parse import quote_plus
 from typing import Any, Callable, Optional
 
 import requests
@@ -20,8 +21,19 @@ import requests
 _LOGGER = logging.getLogger(__name__)
 
 API_BASE = "https://api.v2.gdxp.com/"
-APP_NAME = "LiveHome"
-APP_VERSION = "2.6.2"
+APP_NAME = "aiwit"
+APP_VERSION = "3.6.1"
+
+# Every login ends the session of another client of the account.
+RELOGIN_INTERVAL = 120.0
+DEVICE_LIST_INTERVAL = 600.0
+
+
+class ClientStopped(RuntimeError):
+    """The client was stopped and may not contact the cloud."""
+
+    def __init__(self) -> None:
+        super().__init__("The Aiwit client is stopped")
 
 
 def _md5(s: str) -> str:
@@ -75,6 +87,10 @@ class AiwitClient:
         self.msg_ip: Optional[str] = None
         self.msg_port: Optional[int] = None
         self.known_devices: list[str] = []
+        # Cameras from REST, including shared ones; None until a request succeeded.
+        self._listed_devices: Optional[dict[str, dict]] = None
+        self._socket_devices: list[str] = []
+        self._listed_at = 0.0
 
         # Callbacks (set by coordinator)
         self.on_ring: Optional[Callable[[str, dict], None]] = None
@@ -82,12 +98,22 @@ class AiwitClient:
         self.on_device_info: Optional[Callable[[str, dict], None]] = None
         self.on_device_properties: Optional[Callable[[str, dict], None]] = None
         self.on_state: Optional[Callable[[str, dict], None]] = None
+        self.on_account_devices: Optional[Callable[[list[str]], None]] = None
+        self.on_property_set: Optional[Callable[[str, dict], None]] = None
+        self.on_relay: Optional[Callable[[str, dict], None]] = None
         self.on_connected: Optional[Callable[[], None]] = None
         self.on_disconnected: Optional[Callable[[], None]] = None
 
+        # Cameras with an open live view: a status request must not end their session.
+        self.live_devices: set[str] = set()
+        self._status_wakes: set[str] = set()
+        self._last_property_target: Optional[str] = None
+
         self._sock: Optional[socket.socket] = None
         self._running = False
-        self._want_run = False
+        self._stopped = threading.Event()
+        self._login_lock = threading.Lock()
+        self._last_login_at: Optional[float] = None
         self._hb_counter = 0
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()
@@ -103,15 +129,45 @@ class AiwitClient:
             "User-Agent": "okhttp/4.9.0",
         }
 
+    def _check_running(self) -> None:
+        if self._stopped.is_set():
+            raise ClientStopped
+
+    def _renew_session(self, rejected: Optional[str]) -> None:
+        """Replace a session that the cloud rejected, at most once per interval.
+
+        Callers that were rejected with the same session share one login.
+        """
+        with self._login_lock:
+            self._check_running()
+            if self.session_id and self.session_id != rejected:
+                return
+            now = time.monotonic()
+            if (
+                self._last_login_at is not None
+                and now - self._last_login_at < RELOGIN_INTERVAL
+            ):
+                raise RuntimeError("the last login was too recent")
+            try:
+                self.login()
+            except requests.RequestException:
+                raise
+            except Exception:
+                self._last_login_at = now
+                raise
+            self._last_login_at = now
+
     def login(self) -> dict:
+        self._check_running()
         if not self.login_sign_key:
             raise RuntimeError(
                 "Login signature key is missing (see tools/extract_keys.py)"
             )
         sign = _md5(f"{self.username}/{self.password}{self.login_sign_key}")
+        # The server URL-decodes these two once more after decoding the form.
         data = {
-            "username": self.username,
-            "password": self.password,
+            "username": quote_plus(self.username),
+            "password": quote_plus(self.password),
             "pushToken": "pushToken",
             "sign": sign,
             "appSn": self.udid,
@@ -133,6 +189,7 @@ class AiwitClient:
     def fetch_servers(self) -> tuple[str, int]:
         if not self.session_id:
             raise RuntimeError("Not logged in")
+        self._check_running()
         url = f"{API_BASE}check_session/{self.session_id}/{self.udid}"
         r = requests.get(url, headers=self._base_headers(), timeout=15)
         r.raise_for_status()
@@ -146,6 +203,43 @@ class AiwitClient:
         port = int(cmd_servers[0]["port"])
         self.msg_ip, self.msg_port = ip, port
         return ip, port
+
+    def refresh_devices(self, *, renew: bool = True) -> None:
+        """Read the cameras of the account; a failure keeps the ones already known."""
+        self._listed_at = time.monotonic()
+        try:
+            data = self._rest_get(
+                lambda: f"{API_BASE}app_group/list_v2/{self.session_id}/{self.udid}",
+                renew=renew,
+            )
+            if data.get("resultCode") != 0:
+                raise RuntimeError(f"resultCode {data.get('resultCode')}")
+            self._listed_devices = {
+                item["device_sn"]: item
+                for item in data["content"]["list"]
+                if item.get("device_sn")
+            }
+        except ClientStopped:
+            raise
+        except (
+            requests.RequestException, RuntimeError, ValueError, KeyError,
+            TypeError, AttributeError,
+        ) as err:
+            _LOGGER.warning("Cannot read the camera list: %s", type(err).__name__)
+
+    def _announce_devices(self) -> None:
+        """Report the cameras of the account and ask new ones for their status."""
+        listed = self._listed_devices or {}
+        udids = list(dict.fromkeys([*listed, *self._socket_devices]))
+        if self.on_state:
+            for udid, item in listed.items():
+                self.on_state(udid, {"state": item.get("state")})
+        if self._listed_devices is not None and self.on_account_devices:
+            self.on_account_devices(udids)
+        for udid in udids:
+            if udid not in self.known_devices:
+                self.known_devices.append(udid)
+                self.wakeup_device(udid)
 
     def _send(self, obj: dict) -> None:
         if not self._sock:
@@ -176,7 +270,46 @@ class AiwitClient:
 
     def wakeup_device(self, device_udid: str) -> None:
         """Wake device so it pushes device-info / device-properties."""
+        self._status_wakes.add(device_udid)
+        self._send_wakeup(device_udid)
+
+    def _send_wakeup(self, device_udid: str) -> None:
         self._send({"cmd": "wakeup", "udid": self.udid, "peer": device_udid})
+
+    def start_live(self, device_udid: str) -> None:
+        """Wake the camera for a viewer; on_relay gets the address of its video."""
+        self.live_devices.add(device_udid)
+        self._send_wakeup(device_udid)
+
+    def ping_device(self, device_udid: str) -> None:
+        """Keep the session of an awake camera open; it answers with device-info."""
+        self._send(
+            {
+                "cmd": "ping",
+                "udid": self.udid,
+                "username": self.username,
+                "peer": device_udid,
+            }
+        )
+
+    def finish_live(self, device_udid: str) -> None:
+        """Stop watching; the camera goes to sleep when nobody else watches."""
+        self.live_devices.discard(device_udid)
+        self._finish_preview(device_udid)
+
+    def _finish_preview(self, device_udid: str) -> None:
+        self._send({"cmd": "preview-finish", "udid": self.udid, "peer": device_udid})
+
+    def _advance_status_wake(self, device_udid: str, cmd: str) -> None:
+        """Ask a camera woken for its status for device-info, then let it sleep."""
+        if device_udid not in self._status_wakes:
+            return
+        if cmd == "device-properties":
+            self.ping_device(device_udid)
+            return
+        self._status_wakes.discard(device_udid)
+        if device_udid not in self.live_devices:
+            self._finish_preview(device_udid)
 
     def request_devices_state(self) -> None:
         self._send({"cmd": "devices-state", "udid": self.udid})
@@ -211,19 +344,56 @@ class AiwitClient:
         # Follow-up wakeup so the device reports the new values
         self.wakeup_device(device_udid)
 
-    def _rest_get(self, build_url: Callable[[], str]) -> dict:
-        """GET JSON; if the cloud rejects the session, log in once and retry.
+    def set_ring_volume(self, device_udid: str, value: int) -> None:
+        """Ask for a new volume; the cloud wakes the camera, whose echo confirms it."""
+        if not self._sock:
+            raise ConnectionError("The Aiwit cloud is not connected")
+        self._last_property_target = device_udid
+        self._send(
+            {
+                "cmd": "set-property",
+                "udid": self.udid,
+                "peer": device_udid,
+                "properties": [{"category": "ring_volume", "value": value}],
+            }
+        )
+
+    def _handle_property_set(self, obj: dict) -> None:
+        """Pass on the echo of the camera, and a refusal by the cloud.
+
+        The cloud accepts a change at once, without naming the camera; only the
+        notification that follows proves that the camera applied it.
+        """
+        is_echo = obj.get("msg_type") == "notification"
+        accepted = obj.get("err_no", 0) == 0
+        device = obj.get("udid") or self._last_property_target
+        if not device or not self.on_property_set or (accepted and not is_echo):
+            return
+        items = obj.get("properties")
+        values = {
+            item["category"]: item.get("value")
+            for item in (items if isinstance(items, list) else [])
+            if isinstance(item, dict) and "category" in item
+        }
+        self.on_property_set(device, {"values": values, "ok": accepted})
+
+    def _rest_get(self, build_url: Callable[[], str], *, renew: bool = True) -> dict:
+        """GET JSON; if the cloud rejects the session, renew it and retry once.
+
+        With ``renew`` off the rejection is returned as it is.
 
         ``build_url`` is re-evaluated after the relogin because the session id
         is part of the URL path.
         """
         for attempt in (1, 2):
+            self._check_running()
+            session_id = self.session_id
             r = requests.get(build_url(), headers=self._base_headers(), timeout=15)
             r.raise_for_status()
             data = r.json()
             code = data.get("resultCode") if isinstance(data, dict) else None
-            if code in (0, None) or attempt == 2:
-                if code not in (0, None):
+            if code in (0, None) or attempt == 2 or not renew:
+                if code not in (0, None) and renew:
                     _LOGGER.warning(
                         "Aiwit REST resultCode=%s msg=%s (apres relogin)",
                         code,
@@ -236,7 +406,9 @@ class AiwitClient:
                 data.get("msg"),
             )
             try:
-                self.login()
+                self._renew_session(session_id)
+            except ClientStopped:
+                raise
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Aiwit relogin impossible: %s", err)
                 return data
@@ -282,6 +454,7 @@ class AiwitClient:
         """
         if not self.session_id:
             raise RuntimeError("Not logged in")
+        self._check_running()
         data = {"session_id": self.session_id, "device_sn": device_udid}
         for key in (
             "PIR",
@@ -292,6 +465,7 @@ class AiwitClient:
             "reverse_video",
             "guard_position",
             "motion_enable",
+            "ring_volume",
         ):
             if key in properties:
                 data[key] = str(properties[key])
@@ -380,6 +554,7 @@ class AiwitClient:
         }
         last_err: Exception | None = None
         for scheme in ("https", "http"):
+            self._check_running()
             url = f"{scheme}://{bucket}.{endpoint}/{object_key}"
             try:
                 r = requests.get(url, headers=headers, timeout=90)
@@ -691,6 +866,12 @@ class AiwitClient:
             self._send(
                 {"cmd": "heartbeat", "udid": self.udid, "sn": self._hb_counter}
             )
+            if time.monotonic() - self._listed_at >= DEVICE_LIST_INTERVAL:
+                try:
+                    self.refresh_devices(renew=False)
+                except ClientStopped:
+                    break
+                self._announce_devices()
 
     def _read_loop(self) -> None:
         buf = b""
@@ -731,11 +912,14 @@ class AiwitClient:
                         self.on_connected()
                     except Exception:  # noqa: BLE001
                         _LOGGER.exception("on_connected error")
-            for d in obj.get("devices") or []:
-                udid = d.get("udid")
-                if udid and udid not in self.known_devices:
-                    self.known_devices.append(udid)
-                    self.wakeup_device(udid)
+                self._socket_devices = [
+                    d["udid"] for d in obj.get("devices") or [] if d.get("udid")
+                ]
+                self._announce_devices()
+            else:
+                _LOGGER.warning(
+                    "Aiwit socket login refused (err_no %s)", obj.get("err_no")
+                )
             return
 
         if cmd in ("preview-start", "wakeup"):
@@ -747,6 +931,13 @@ class AiwitClient:
             )
             if not device:
                 return
+            if wtype in ("RING", "PIR"):
+                self._status_wakes.discard(device)
+            if not obj.get("err_no") and obj.get("pk") and self.on_relay:
+                try:
+                    self.on_relay(device, obj)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("on_relay error")
             if wtype == "RING" and self.on_ring:
                 try:
                     self.on_ring(device, obj)
@@ -757,6 +948,10 @@ class AiwitClient:
                     self.on_pir(device, obj)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("on_pir error")
+            return
+
+        if cmd == "set-property":
+            self._handle_property_set(obj)
             return
 
         if cmd == "device-info":
@@ -771,6 +966,8 @@ class AiwitClient:
                     self.on_device_info(device, info)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("on_device_info error")
+            if device:
+                self._advance_status_wake(device, cmd)
             return
 
         if cmd == "device-properties":
@@ -781,6 +978,8 @@ class AiwitClient:
                     self.on_device_properties(device, props)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("on_device_properties error")
+            if device:
+                self._advance_status_wake(device, cmd)
             return
 
         if cmd == "kickout-app":
@@ -807,9 +1006,18 @@ class AiwitClient:
                         _LOGGER.exception("on_state error")
 
     def connect_once(self) -> None:
-        self.login()
-        ip, port = self.fetch_servers()
+        session_id = self.session_id
+        try:
+            ip, port = self.fetch_servers()
+        except ClientStopped:
+            raise
+        except RuntimeError:
+            self._renew_session(session_id)
+            ip, port = self.fetch_servers()
+        self.refresh_devices()
+        self._check_running()
         self._sock = socket.create_connection((ip, port), timeout=10)
+        self._check_running()
         self._sock.settimeout(None)
         self._running = True
         self._send_login()
@@ -829,23 +1037,24 @@ class AiwitClient:
         """Start reconnect loop in a daemon thread (for Home Assistant)."""
         if self._main_thread and self._main_thread.is_alive():
             return
-        self._want_run = True
+        self._check_running()
 
         def _loop() -> None:
             backoff = self.reconnect_delay
             max_backoff = 300.0  # 5 minutes plafond
-            while self._want_run:
+            while not self._stopped.is_set():
                 try:
                     self.connect_once()
                     backoff = self.reconnect_delay  # connexion OK -> reset backoff
+                except ClientStopped:
+                    break
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning("Aiwit connection error: %s", err)
                 finally:
                     self._cleanup_socket()
-                if not self._want_run:
-                    break
                 _LOGGER.debug("Aiwit reconnecting in %.1fs", backoff)
-                time.sleep(backoff)
+                if self._stopped.wait(backoff):
+                    break
                 backoff = min(backoff * 2, max_backoff)
 
         self._main_thread = threading.Thread(
@@ -854,7 +1063,8 @@ class AiwitClient:
         self._main_thread.start()
 
     def stop(self) -> None:
-        self._want_run = False
+        """Disconnect for good: a stopped client never contacts the cloud again."""
+        self._stopped.set()
         self._running = False
         self._cleanup_socket()
 
