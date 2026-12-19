@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import patch
 
 from conftest import UID, make_entry, setup
@@ -78,7 +79,7 @@ def wait(hass, freezer: FrozenDateTimeFactory):
 
 @pytest.fixture
 async def cloud(hass, cloud, entry, freezer) -> Cloud:
-    socket = Cloud(hass.data[DOMAIN][entry.entry_id]["client"])
+    socket = Cloud(entry.runtime_data.client)
     socket.push({"cmd": "device-state", "udid": UID, "state": 2})
     await settle(hass)
     return socket
@@ -112,10 +113,117 @@ async def test_only_a_viewer_wakes_the_camera(hass, cloud, rtsp, wait) -> None:
     assert cloud.count("wakeup") == 1
     assert relay.running
     assert relay.kwargs["host"] == "192.0.2.20"
-    assert (relay.kwargs["video_port"], relay.kwargs["speak_port"]) == (40001, 40003)
+    ports = [relay.kwargs[f"{kind}_port"] for kind in ("video", "audio", "speak")]
+    assert ports == [40001, 40002, 40003]
 
     relay.kwargs["on_video"](fakes.VideoPacket(b"\x65", 0, True))
     assert hass.states.get(camera_id).state == "streaming"
+
+
+async def test_sound_goes_to_the_stream(cloud, rtsp, wait) -> None:
+    assert rtsp.kwargs["audio"]
+    relay = await open_view(rtsp, cloud, wait)
+    relay.kwargs["on_audio"]("sound")
+    assert rtsp.args[0].sounds == ["sound"]
+
+
+async def test_sessions_share_the_timeline_and_the_format_report(cloud, rtsp, wait) -> None:
+    first = await open_view(rtsp, cloud, wait)
+    await wait(25)
+    second = await open_view(rtsp, cloud, wait)
+    assert second is not first
+    for name in ("timeline", "unknown_audio"):
+        assert second.kwargs[name] is first.kwargs[name]
+
+
+async def test_session_without_an_audio_port_has_video(cloud, rtsp, wait) -> None:
+    rtsp.args[0].viewer_count = 1
+    rtsp.kwargs["on_demand"]()
+    await wait(1)
+    with patch.object(fakes.RelayViewer, "receives_audio", False):
+        cloud.push({key: SESSION[key] for key in SESSION if key != "audio_port"})
+        await wait(1)
+    assert relays()[-1].running
+    assert relays()[-1].kwargs["audio_port"] is None
+    assert rtsp.args[0].expects_audio is False
+
+    await wait(25)
+    await open_view(rtsp, cloud, wait)
+    assert rtsp.args[0].expects_audio is True
+
+
+@pytest.mark.parametrize("error", [OSError, OverflowError])
+async def test_relay_that_cannot_be_opened_ends_the_session(cloud, rtsp, wait, error) -> None:
+    fakes.FakeServer.start_error[fakes.RelayViewer] = error()
+    await open_view(rtsp, cloud, wait)
+    assert cloud.count("preview-finish") == 1
+    fakes.FakeServer.start_error.clear()
+    await wait(10)
+    assert (await open_view(rtsp, cloud, wait)).running
+
+
+async def test_session_that_ends_while_the_relay_opens_sends_no_pings(
+    hass, entry, cloud, rtsp, wait
+) -> None:
+    gate = asyncio.Event()
+    start = fakes.RelayViewer.start
+
+    async def slow_start(self) -> None:
+        await gate.wait()
+        await start(self)
+
+    rtsp.args[0].viewer_count = 1
+    rtsp.kwargs["on_demand"]()
+    await wait(1)
+    with patch.object(fakes.RelayViewer, "start", slow_start):
+        cloud.push(SESSION)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        unload = hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        assert await unload
+        await hass.async_block_till_done()
+    assert len(relays()) == 1 and not relays()[0].running
+    await wait(60)
+    assert cloud.count("ping") == 0
+    assert cloud.count("preview-finish") == 1
+
+
+async def test_session_that_starts_while_the_last_relay_opens_pings_once(
+    hass, cloud, rtsp, wait
+) -> None:
+    gate = asyncio.Event()
+    start = fakes.RelayViewer.start
+
+    async def slow_start(self) -> None:
+        await gate.wait()
+        await start(self)
+
+    live = rtsp.kwargs["on_demand"].__self__
+    rtsp.args[0].viewer_count = 1
+    rtsp.kwargs["on_demand"]()
+    await wait(1)
+    with patch.object(fakes.RelayViewer, "start", slow_start):
+        cloud.push(SESSION)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        live._end_session()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        cloud.push({**SESSION, "cmd": "preview-start", "udid": UID, "wakeup_type": "RING"})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await hass.async_block_till_done()
+    first, second = relays()
+    assert (first.running, second.running) == (False, True)
+    before = cloud.count("ping")
+    for _ in range(3):
+        second.last_media_at = fakes.time.monotonic()
+        await wait(10)
+    assert cloud.count("ping") == before + 3
 
 
 async def test_pings_keep_the_session_open(cloud, rtsp, wait) -> None:
@@ -205,7 +313,7 @@ async def test_shutdown_ends_the_session(hass, entry, cloud, rtsp, wait, how) ->
 
 
 async def test_status_wake_reads_the_battery_and_ends(hass, entry, cloud, wait) -> None:
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator = entry.runtime_data.coordinator
     coordinator.refresh_device(UID)
     cloud.push({"cmd": "device-properties", "udid": UID, "properties": {"PIR": 3}})
     assert cloud.count("ping") == 1
@@ -220,7 +328,7 @@ async def test_status_wake_reads_the_battery_and_ends(hass, entry, cloud, wait) 
 
 async def test_status_wake_does_not_end_a_live_view(hass, entry, cloud, rtsp, wait) -> None:
     relay = await open_view(rtsp, cloud, wait)
-    hass.data[DOMAIN][entry.entry_id]["coordinator"].refresh_device(UID)
+    entry.runtime_data.coordinator.refresh_device(UID)
     cloud.push({"cmd": "device-info", "udid": UID, "info": {"battery_level": 612}})
     await wait(1)
     assert cloud.count("preview-finish") == 0

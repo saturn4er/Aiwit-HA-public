@@ -3,73 +3,110 @@
     "step": {
       "user": {
         "title": "Aiwit / EKEN",
-        "description": "Avec la configuration **entièrement locale**, la caméra ne parle qu'à Home Assistant : vue en direct, sonnette, mouvement et batterie, sans compte Aiwit. Il te faut la clé média de la caméra (voir README).\n\nAvec un **compte Aiwit**, les événements, les vignettes et les clips viennent du cloud du fabricant.",
+        "description": "Avec la configuration **entièrement locale**, la caméra ne parle qu'à Home Assistant : vue en direct, sonnette, mouvement, images et batterie, sans compte Aiwit.\n\nAvec un **compte Aiwit**, les événements, les vignettes et les clips viennent du cloud du fabricant.",
         "menu_options": {
-          "account": "Compte Aiwit (cloud)",
-          "full_local": "Entièrement local, sans compte"
+          "full_local": "Entièrement local, sans compte (recommandé)",
+          "cloud": "Compte Aiwit (cloud)"
         }
       },
-      "account": {
-        "title": "Aiwit / EKEN",
-        "description": "Renseigne les identifiants du compte cloud Aiwit/EKEN et les deux clés client. Les clés ne sont pas fournies avec l'intégration : extrais-les du paquet de l'app officielle avec tools/extract_keys.py (voir README). Utilise un compte secondaire dédié si possible (une seule session est autorisée en même temps).",
+      "cloud": {
+        "title": "Aiwit / EKEN — compte",
+        "description": "Renseigne le compte cloud Aiwit/EKEN et les deux clés client. Les clés ne sont pas fournies avec l'intégration : extrais-les du paquet de l'app officielle avec tools/extract_keys.py (voir README). Utilise un compte secondaire dédié si possible.",
         "data": {
           "username": "Email / identifiant",
           "password": "Mot de passe",
           "login_sign_key": "Clé de signature du login (issue de tools/extract_keys.py)",
-          "socket_key": "Clé de login socket (issue de tools/extract_keys.py)",
-          "udid": "UDID client (optionnel, généré automatiquement si vide)"
+          "socket_key": "Clé de login socket (issue de tools/extract_keys.py)"
         }
       },
       "full_local": {
         "title": "Aiwit / EKEN — mode entièrement local",
-        "description": "**À lire avant de continuer.** En mode entièrement local, Home Assistant remplace le cloud du fabricant pour la caméra :\n\n- La caméra apparaît hors ligne dans l'app du téléphone.\n- L'enregistrement cloud s'arrête : ni clips ni vignettes pour les nouveaux événements.\n- Ton routeur doit envoyer la caméra vers Home Assistant : soit avec un seul enregistrement DNS statique, hôte de contrôle → adresse IP de Home Assistant (recommandé), soit en distribuant Home Assistant comme serveur DNS. Dans le second cas, si Home Assistant est arrêté, le DNS l'est aussi pour tous les clients qui l'utilisent.\n- Redémarre la caméra après le changement de DNS (sans réinitialisation d'usine) : elle cherche son serveur au démarrage.\n- La première caméra qui s'enregistre est associée, toute autre est refusée.\n\nPour revenir au cloud, annule le changement de DNS sur le routeur et redémarre la caméra.",
+        "description": "En mode entièrement local, Home Assistant remplace le cloud du fabricant pour la caméra : elle apparaît hors ligne dans l'app et l'enregistrement cloud s'arrête.\n\nHome Assistant a besoin d'une adresse IP fixe. Ces deux noms doivent y mener la caméra :\n\n- `{camera_host}` → `{ip}`\n- `{storage_host}` → `{ip}` (images des événements)\n\nN'importe quel appareil de ton réseau peut se faire passer pour la caméra : garde-la sur un réseau de confiance.",
         "data": {
           "advertise_ip": "Adresse IP de Home Assistant",
-          "dns_server": "Activer le serveur DNS (port 53)",
-          "upstream_dns": "Serveur DNS en amont",
-          "camera_host": "Hôte de contrôle de la caméra",
-          "pk": "Clé média (pk)",
-          "rtsp_port": "Port RTSP",
-          "rtsp_lan": "Exposer le flux RTSP sur le réseau local",
-          "max_watch_minutes": "Durée maximale de visionnage en minutes (0 = illimitée)",
+          "dns": "Comment la caméra trouve Home Assistant",
+          "event_pictures": "Images des appuis et des mouvements",
+          "thumbnail_path": "Dossier des images",
+          "max_watch_minutes": "Durée maximale de visionnage (0 = illimitée)",
           "confirm": "J'ai compris : la caméra passe hors ligne dans l'app et l'enregistrement cloud s'arrête"
         },
         "data_description": {
-          "advertise_ip": "Adresse que la caméra peut joindre sur le réseau local.",
-          "dns_server": "Désactive-le si un enregistrement DNS statique de ton routeur envoie la caméra ici : le port 53 n'est alors pas utilisé.",
-          "upstream_dns": "Utilisé seulement par le serveur DNS : toutes les autres requêtes DNS y sont transmises. N'indique pas Home Assistant lui-même, ni un routeur qui transmet ses requêtes à Home Assistant.",
-          "camera_host": "Seul ce nom reçoit l'adresse de Home Assistant en réponse.",
-          "pk": "16 caractères. Le README explique où la trouver.",
-          "rtsp_port": "Port du flux vidéo local.",
-          "rtsp_lan": "Désactivé : seul Home Assistant peut ouvrir le flux. Activé : toute personne sur ton réseau peut regarder, car le flux n'a pas de mot de passe.",
-          "max_watch_minutes": "La caméra se rendort après cette durée, même si une vue en direct est encore ouverte, pour préserver sa batterie. Un appui sur la sonnette ou un mouvement ouvre toujours une nouvelle session."
+          "advertise_ip": "Adresse que la caméra peut joindre sur le réseau local. Sous Docker avec des ports publiés : l'adresse de l'hôte Docker.",
+          "dns": "Serveur DNS intégré : ton routeur distribue Home Assistant comme serveur DNS. Enregistrements DNS sur le routeur : le port 53 n'est pas utilisé.",
+          "event_pictures": "La caméra téléverse une image de chaque appui et mouvement sur le port 80. Sans téléversement, elle est réveillée une fois de plus pendant environ 2 s, ce qui consomme un peu de batterie.",
+          "thumbnail_path": "Chemin absolu. Laisse vide pour le dossier privé `aiwit` de ton dossier de configuration. Un dossier sous `www` est accessible à toute personne qui atteint Home Assistant.",
+          "max_watch_minutes": "La caméra se rendort après cette durée, même si une vue en direct est encore ouverte, pour préserver sa batterie. Un appui ou un mouvement ouvre toujours une nouvelle session."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Réglages avancés",
+            "description": "Les valeurs par défaut conviennent à la plupart des installations.",
+            "data": {
+              "advertise_ip": "Adresse IP de Home Assistant",
+              "upstream_dns": "Serveur DNS en amont",
+              "rtsp_port": "Port RTSP",
+              "rtsp_lan": "Exposer le flux RTSP sur le réseau local",
+              "motion_picture_interval": "Délai minimal entre deux réveils supplémentaires pour un mouvement",
+              "proxy_port_80": "Un reverse proxy sert le port 80",
+              "storage_confirmed": "La caméra atteint l'hôte de stockage"
+            },
+            "data_description": {
+              "advertise_ip": "Adresse que la caméra peut joindre sur le réseau local. Sous Docker avec des ports publiés : l'adresse de l'hôte Docker.",
+              "upstream_dns": "Utilisé seulement par le serveur DNS intégré, qui y transmet tous les autres noms. N'indique pas Home Assistant lui-même, ni un routeur qui transmet ses requêtes à Home Assistant.",
+              "rtsp_port": "Port du flux vidéo local.",
+              "rtsp_lan": "Désactivé : seul Home Assistant peut ouvrir le flux. Activé : toute personne sur ton réseau peut regarder et écouter, car le flux n'a pas de mot de passe.",
+              "motion_picture_interval": "Un mouvement pendant ce délai n'entraîne pas d'autre réveil supplémentaire, pour préserver la batterie. Un appui sur la sonnette en a toujours un.",
+              "proxy_port_80": "Active cette option si un serveur web sur le port 80 de cette adresse transmet `/download/` à Home Assistant. L'intégration n'ouvre alors pas le port 80.",
+              "storage_confirmed": "Seulement avec des enregistrements DNS sur le routeur. La caméra téléverse des images dès que Home Assistant voit que l'hôte de stockage mène à lui. Active cette option si Home Assistant utilise un autre serveur DNS que la caméra et que tu as vérifié l'enregistrement depuis un autre appareil. Avec un mauvais enregistrement, les images partent vers le stockage du fabricant sur Internet."
+            }
+          }
         }
       },
+      "built_in_dns": {
+        "title": "Permettre à la caméra de trouver Home Assistant",
+        "description": "1. Dans les réglages DHCP de ton routeur, distribue `{ip}` comme seul serveur DNS, au moins à la caméra. Ces appareils n'ont alors plus de DNS quand Home Assistant est arrêté.\n2. Redémarre la caméra. Aucune réinitialisation n'est nécessaire.\n\nLe serveur DNS intégré répond `{ip}` pour `{camera_host}` et `{storage_host}`. Quand la caméra s'est enregistrée, son capteur *Éveillée* s'active. Si aucune caméra n'était attendue, une notification nomme celle qui est associée. Toute autre caméra est refusée."
+      },
+      "router_dns": {
+        "title": "Ajouter les enregistrements DNS",
+        "description": "1. Ajoute deux enregistrements DNS statiques sur ton routeur :\n   - `{camera_host}` → `{ip}`\n   - `{storage_host}` → `{ip}`\n\n   Si le routeur répond aussi aux requêtes IPv6 (AAAA) pour ces noms, fais-lui renvoyer aucune adresse.\n2. Redémarre la caméra. Aucune réinitialisation n'est nécessaire.\n\nQuand la caméra s'est enregistrée, son capteur *Éveillée* s'active. Si aucune caméra n'était attendue, une notification nomme celle qui est associée. Toute autre caméra est refusée."
+      },
       "reauth_confirm": {
-        "title": "Aiwit / EKEN — clés client requises",
-        "description": "Cette entrée a été créée avant que les clés client soient requises. Lance tools/extract_keys.py sur le paquet de l'app officielle (voir README) et saisis les deux clés.",
+        "title": "Aiwit / EKEN — nouvelle connexion",
+        "description": "Le cloud Aiwit a refusé la connexion de **{username}**, ou les clés client manquent. Saisis le mot de passe. Les clés viennent de tools/extract_keys.py (voir README).",
         "data": {
-          "login_sign_key": "Clé de signature du login (issue de tools/extract_keys.py)",
-          "socket_key": "Clé de login socket (issue de tools/extract_keys.py)"
+          "password": "Mot de passe"
+        },
+        "sections": {
+          "advanced": {
+            "name": "Clés client",
+            "description": "Laisse un champ vide pour conserver la clé enregistrée.",
+            "data": {
+              "login_sign_key": "Clé de signature du login (issue de tools/extract_keys.py)",
+              "socket_key": "Clé de login socket (issue de tools/extract_keys.py)"
+            }
+          }
         }
       }
     },
     "error": {
-      "cannot_connect": "Impossible de se connecter au cloud Aiwit (vérifie les identifiants et les clés client)",
-      "invalid_auth": "Identifiant ou mot de passe incorrect",
-      "unknown": "Erreur inattendue",
-      "invalid_ip": "Saisis une adresse IPv4 valide",
-      "upstream_is_self": "Le serveur DNS en amont ne peut pas être Home Assistant lui-même",
-      "invalid_host": "Saisis un nom d'hôte valide",
-      "invalid_pk": "La clé média doit faire exactement 16 caractères ASCII",
+      "cannot_connect": "Impossible de se connecter au cloud Aiwit",
+      "invalid_auth": "Le cloud a refusé la connexion : vérifie l'identifiant, le mot de passe et la clé de signature du login",
+      "keys_required": "Saisis les deux clés client",
       "confirm_required": "Confirme que tu as lu l'avertissement",
-      "pk_not_found": "Saisis la clé média",
-      "local_already_used": "Le mode entièrement local est déjà utilisé par une autre entrée Aiwit"
+      "invalid_advertise_ip": "L'adresse IP de Home Assistant doit être une adresse IPv4 valide",
+      "invalid_upstream_dns": "Le serveur DNS en amont doit être une adresse IPv4 valide",
+      "upstream_is_self": "Le serveur DNS en amont ne peut pas être Home Assistant lui-même",
+      "local_already_used": "Le mode entièrement local est déjà utilisé par une autre entrée Aiwit",
+      "ports_in_use": "Un autre programme utilise ces ports : {ports}. Arrête-le, ou choisis un autre port RTSP ou réglage DNS.",
+      "ports_forbidden": "Home Assistant n'a pas le droit d'ouvrir ces ports : {ports}. Les ports inférieurs à 1024 demandent une autorisation du système, voir le README. Sans elle, choisis les enregistrements DNS sur le routeur.",
+      "folder_not_absolute": "Saisis un chemin absolu, par exemple `/media/aiwit`",
+      "folder_not_writable": "Home Assistant ne peut pas écrire dans ce dossier"
     },
     "abort": {
       "already_configured": "Ce compte est déjà configuré",
-      "reauth_successful": "Clés client enregistrées.",
+      "reauth_successful": "Connexion rétablie.",
       "unknown": "Erreur inattendue",
+      "cameras_taken": "Toutes les caméras de ce compte appartiennent déjà à une autre entrée Aiwit : **{owners}**. Une caméra n'a qu'une seule entrée, rien n'a donc été ajouté.\n\nPour utiliser la caméra via le cloud, ouvre cette entrée → *Configurer* → *Mode cloud* et saisis-y le compte.",
       "already_in_progress": "Cette configuration est déjà en cours",
       "local_already_used": "Le mode entièrement local est déjà utilisé par une autre entrée Aiwit"
     }
@@ -78,92 +115,169 @@
     "step": {
       "init": {
         "title": "Aiwit / EKEN — options",
-        "description": "Modifie les identifiants, les clés client et/ou le répertoire de sortie des vignettes. Laisse le mot de passe vide pour conserver l'actuel. Laisse le chemin des vignettes vide pour le défaut (www/aiwit du dossier de configuration → /local/aiwit/...). Utilise un chemin absolu déjà dans ton allowlist (ex. /media/your_storage/aiwit/thumbnails) pour les notifications.",
-        "data": {
-          "username": "Email / identifiant",
-          "password": "Nouveau mot de passe (laisser vide pour conserver l'actuel)",
-          "login_sign_key": "Clé de signature du login (issue de tools/extract_keys.py)",
-          "socket_key": "Clé de login socket (issue de tools/extract_keys.py)",
-          "thumbnail_path": "Répertoire des vignettes (chemin absolu, vide = www/aiwit)",
-          "mode": "Mode"
+        "description": "Mode actuel : **{mode}**\n\nCaméra associée : `{camera}`\n\nChoisis un mode pour voir ses réglages. Pour revenir du mode entièrement local au cloud, annule aussi la modification DNS sur le routeur et redémarre la caméra.",
+        "menu_options": {
+          "full_local": "Mode entièrement local",
+          "cloud": "Mode cloud (compte Aiwit)",
+          "forget_camera": "Oublier la caméra associée"
         }
       },
-      "local_entry": {
-        "title": "Aiwit / EKEN — options",
-        "description": "Cette entrée fonctionne sans compte Aiwit.",
-        "menu_options": {
-          "full_local": "Réglages du mode entièrement local",
-          "account": "Passer au cloud (compte Aiwit)"
+      "cloud": {
+        "title": "Aiwit / EKEN — compte",
+        "description": "Enregistrer ces réglages sélectionne le mode cloud. Le compte est conservé quand tu passes au mode entièrement local.",
+        "data": {
+          "username": "Email / identifiant",
+          "password": "Mot de passe (laisser vide pour conserver l'actuel)",
+          "thumbnail_path": "Dossier des images",
+          "max_watch_minutes": "Durée maximale de visionnage (0 = illimitée)"
+        },
+        "data_description": {
+          "thumbnail_path": "Chemin absolu. Laisse vide pour le dossier privé `aiwit` de ton dossier de configuration. Un dossier sous `www` est accessible à toute personne qui atteint Home Assistant.",
+          "max_watch_minutes": "La caméra se rendort après cette durée, même si une vue en direct est encore ouverte, pour préserver sa batterie. Un appui ou un mouvement ouvre toujours une nouvelle session."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Clés client",
+            "description": "Laisse un champ vide pour conserver la clé enregistrée.",
+            "data": {
+              "login_sign_key": "Clé de signature du login (issue de tools/extract_keys.py)",
+              "socket_key": "Clé de login socket (issue de tools/extract_keys.py)"
+            }
+          }
         }
       },
       "full_local": {
         "title": "Aiwit / EKEN — mode entièrement local",
-        "description": "**À lire avant de continuer.** En mode entièrement local, Home Assistant remplace le cloud du fabricant pour la caméra :\n\n- La caméra apparaît hors ligne dans l'app du téléphone.\n- L'enregistrement cloud s'arrête : ni clips ni vignettes pour les nouveaux événements.\n- Ton routeur doit envoyer la caméra vers Home Assistant : soit avec un seul enregistrement DNS statique, hôte de contrôle → adresse IP de Home Assistant (recommandé), soit en distribuant Home Assistant comme serveur DNS. Dans le second cas, si Home Assistant est arrêté, le DNS l'est aussi pour tous les clients qui l'utilisent.\n- Redémarre la caméra après le changement de DNS (sans réinitialisation d'usine) : elle cherche son serveur au démarrage.\n- La première caméra qui s'enregistre est associée, toute autre est refusée.\n\nTu peux revenir au cloud à tout moment : annule le changement de DNS sur le routeur, redémarre la caméra et choisis le cloud ici.",
+        "description": "En mode entièrement local, Home Assistant remplace le cloud du fabricant pour la caméra : elle apparaît hors ligne dans l'app et l'enregistrement cloud s'arrête.\n\nHome Assistant a besoin d'une adresse IP fixe. Ces deux noms doivent y mener la caméra :\n\n- `{camera_host}` → `{ip}`\n- `{storage_host}` → `{ip}` (images des événements)\n\nN'importe quel appareil de ton réseau peut se faire passer pour la caméra : garde-la sur un réseau de confiance.\n\nSeule la caméra associée fonctionne localement. Les autres caméras d'un compte n'ont pas de vue en direct dans ce mode.",
         "data": {
           "advertise_ip": "Adresse IP de Home Assistant",
-          "dns_server": "Activer le serveur DNS (port 53)",
-          "upstream_dns": "Serveur DNS en amont",
-          "camera_host": "Hôte de contrôle de la caméra",
-          "pk": "Clé média (pk)",
-          "rtsp_port": "Port RTSP",
-          "rtsp_lan": "Exposer le flux RTSP sur le réseau local",
-          "max_watch_minutes": "Durée maximale de visionnage en minutes (0 = illimitée)",
-          "forget_camera": "Oublier la caméra associée",
+          "dns": "Comment la caméra trouve Home Assistant",
+          "event_pictures": "Images des appuis et des mouvements",
+          "thumbnail_path": "Dossier des images",
+          "max_watch_minutes": "Durée maximale de visionnage (0 = illimitée)",
           "confirm": "J'ai compris : la caméra passe hors ligne dans l'app et l'enregistrement cloud s'arrête"
         },
         "data_description": {
-          "advertise_ip": "Adresse que la caméra peut joindre sur le réseau local.",
-          "dns_server": "Désactive-le si un enregistrement DNS statique de ton routeur envoie la caméra ici : le port 53 n'est alors pas utilisé.",
-          "upstream_dns": "Utilisé seulement par le serveur DNS : toutes les autres requêtes DNS y sont transmises. N'indique pas Home Assistant lui-même, ni un routeur qui transmet ses requêtes à Home Assistant.",
-          "camera_host": "Seul ce nom reçoit l'adresse de Home Assistant en réponse.",
-          "pk": "16 caractères. Laisse vide pour la lire dans le clip cloud le plus récent ou, si ce n'est pas possible, pour conserver l'actuelle.",
-          "rtsp_port": "Port du flux vidéo local.",
-          "rtsp_lan": "Désactivé : seul Home Assistant peut ouvrir le flux. Activé : toute personne sur ton réseau peut regarder, car le flux n'a pas de mot de passe.",
-          "max_watch_minutes": "La caméra se rendort après cette durée, même si une vue en direct est encore ouverte, pour préserver sa batterie. Un appui sur la sonnette ou un mouvement ouvre toujours une nouvelle session.",
-          "forget_camera": "Caméra attendue : {camera}. Toute autre est refusée. Active cette option pour associer à sa place la prochaine caméra qui s'enregistre."
+          "advertise_ip": "Adresse que la caméra peut joindre sur le réseau local. Sous Docker avec des ports publiés : l'adresse de l'hôte Docker.",
+          "dns": "Serveur DNS intégré : ton routeur distribue Home Assistant comme serveur DNS. Enregistrements DNS sur le routeur : le port 53 n'est pas utilisé.",
+          "event_pictures": "La caméra téléverse une image de chaque appui et mouvement sur le port 80. Sans téléversement, elle est réveillée une fois de plus pendant environ 2 s, ce qui consomme un peu de batterie.",
+          "thumbnail_path": "Chemin absolu. Laisse vide pour le dossier privé `aiwit` de ton dossier de configuration. Un dossier sous `www` est accessible à toute personne qui atteint Home Assistant.",
+          "max_watch_minutes": "La caméra se rendort après cette durée, même si une vue en direct est encore ouverte, pour préserver sa batterie. Un appui ou un mouvement ouvre toujours une nouvelle session."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Réglages avancés",
+            "description": "Les valeurs par défaut conviennent à la plupart des installations.",
+            "data": {
+              "advertise_ip": "Adresse IP de Home Assistant",
+              "upstream_dns": "Serveur DNS en amont",
+              "rtsp_port": "Port RTSP",
+              "rtsp_lan": "Exposer le flux RTSP sur le réseau local",
+              "motion_picture_interval": "Délai minimal entre deux réveils supplémentaires pour un mouvement",
+              "proxy_port_80": "Un reverse proxy sert le port 80",
+              "storage_confirmed": "La caméra atteint l'hôte de stockage"
+            },
+            "data_description": {
+              "advertise_ip": "Adresse que la caméra peut joindre sur le réseau local. Sous Docker avec des ports publiés : l'adresse de l'hôte Docker.",
+              "upstream_dns": "Utilisé seulement par le serveur DNS intégré, qui y transmet tous les autres noms. N'indique pas Home Assistant lui-même, ni un routeur qui transmet ses requêtes à Home Assistant.",
+              "rtsp_port": "Port du flux vidéo local.",
+              "rtsp_lan": "Désactivé : seul Home Assistant peut ouvrir le flux. Activé : toute personne sur ton réseau peut regarder et écouter, car le flux n'a pas de mot de passe.",
+              "motion_picture_interval": "Un mouvement pendant ce délai n'entraîne pas d'autre réveil supplémentaire, pour préserver la batterie. Un appui sur la sonnette en a toujours un.",
+              "proxy_port_80": "Active cette option si un serveur web sur le port 80 de cette adresse transmet `/download/` à Home Assistant. L'intégration n'ouvre alors pas le port 80.",
+              "storage_confirmed": "Seulement avec des enregistrements DNS sur le routeur. La caméra téléverse des images dès que Home Assistant voit que l'hôte de stockage mène à lui. Active cette option si Home Assistant utilise un autre serveur DNS que la caméra et que tu as vérifié l'enregistrement depuis un autre appareil. Avec un mauvais enregistrement, les images partent vers le stockage du fabricant sur Internet."
+            }
+          }
         }
       },
-      "account": {
-        "title": "Aiwit / EKEN — passer au cloud",
-        "description": "Renseigne les identifiants du compte cloud Aiwit/EKEN et les deux clés client. Les clés ne sont pas fournies avec l'intégration : extrais-les du paquet de l'app officielle avec tools/extract_keys.py (voir README). Utilise un compte secondaire dédié si possible (une seule session est autorisée en même temps).",
-        "data": {
-          "username": "Email / identifiant",
-          "password": "Mot de passe",
-          "login_sign_key": "Clé de signature du login (issue de tools/extract_keys.py)",
-          "socket_key": "Clé de login socket (issue de tools/extract_keys.py)",
-          "udid": "UDID client (optionnel, généré automatiquement si vide)"
-        }
+      "built_in_dns": {
+        "title": "Permettre à la caméra de trouver Home Assistant",
+        "description": "1. Dans les réglages DHCP de ton routeur, distribue `{ip}` comme seul serveur DNS, au moins à la caméra. Ces appareils n'ont alors plus de DNS quand Home Assistant est arrêté.\n2. Redémarre la caméra. Aucune réinitialisation n'est nécessaire.\n\nLe serveur DNS intégré répond `{ip}` pour `{camera_host}` et `{storage_host}`. Quand la caméra s'est enregistrée, son capteur *Éveillée* s'active. Si aucune caméra n'était attendue, une notification nomme celle qui est associée. Toute autre caméra est refusée."
+      },
+      "router_dns": {
+        "title": "Ajouter les enregistrements DNS",
+        "description": "1. Ajoute deux enregistrements DNS statiques sur ton routeur :\n   - `{camera_host}` → `{ip}`\n   - `{storage_host}` → `{ip}`\n\n   Si le routeur répond aussi aux requêtes IPv6 (AAAA) pour ces noms, fais-lui renvoyer aucune adresse.\n2. Redémarre la caméra. Aucune réinitialisation n'est nécessaire.\n\nQuand la caméra s'est enregistrée, son capteur *Éveillée* s'active. Si aucune caméra n'était attendue, une notification nomme celle qui est associée. Toute autre caméra est refusée."
+      },
+      "forget_camera": {
+        "title": "Oublier la caméra associée ?",
+        "description": "La caméra `{camera}` est associée. Si tu l'oublies, la prochaine caméra qui s'enregistre est associée à sa place. Son appareil est supprimé, sauf si ton compte Aiwit a la caméra."
       }
     },
     "error": {
-      "cannot_connect": "Impossible de se connecter au cloud Aiwit (vérifie les identifiants et les clés client)",
-      "invalid_auth": "Identifiant ou mot de passe incorrect",
-      "unknown": "Erreur inattendue",
-      "invalid_ip": "Saisis une adresse IPv4 valide",
-      "upstream_is_self": "Le serveur DNS en amont ne peut pas être Home Assistant lui-même",
-      "invalid_host": "Saisis un nom d'hôte valide",
-      "invalid_pk": "La clé média doit faire exactement 16 caractères ASCII",
-      "pk_not_found": "Aucune clé média trouvée dans les clips cloud récents. Saisis-la manuellement.",
+      "cannot_connect": "Impossible de se connecter au cloud Aiwit",
+      "invalid_auth": "Le cloud a refusé la connexion : vérifie l'identifiant, le mot de passe et la clé de signature du login",
+      "keys_required": "Saisis les deux clés client",
       "confirm_required": "Confirme que tu as lu l'avertissement",
+      "invalid_advertise_ip": "L'adresse IP de Home Assistant doit être une adresse IPv4 valide",
+      "invalid_upstream_dns": "Le serveur DNS en amont doit être une adresse IPv4 valide",
+      "upstream_is_self": "Le serveur DNS en amont ne peut pas être Home Assistant lui-même",
       "local_already_used": "Le mode entièrement local est déjà utilisé par une autre entrée Aiwit",
-      "already_configured": "Ce compte est déjà configuré"
+      "ports_in_use": "Un autre programme utilise ces ports : {ports}. Arrête-le, ou choisis un autre port RTSP ou réglage DNS.",
+      "already_configured": "Ce compte est déjà configuré",
+      "password_required": "Saisis le mot de passe",
+      "ports_forbidden": "Home Assistant n'a pas le droit d'ouvrir ces ports : {ports}. Les ports inférieurs à 1024 demandent une autorisation du système, voir le README. Sans elle, choisis les enregistrements DNS sur le routeur.",
+      "folder_not_absolute": "Saisis un chemin absolu, par exemple `/media/aiwit`",
+      "folder_not_writable": "Home Assistant ne peut pas écrire dans ce dossier"
     }
   },
   "issues": {
     "camera_taken": {
       "title": "Aiwit : une caméra appartient à une autre entrée",
-      "description": "La caméra `{camera}` appartient à l'entrée **{owner}**. L'entrée **{entry}** ne la prend pas en charge.\n\n- Pour utiliser cette caméra dans un autre mode, change-le sur l'entrée existante : **{owner}** → *Configurer* → *Mode*. Une seule entrée peut utiliser le mode entièrement local.\n- Pour utiliser cette caméra avec **{entry}**, supprime l'entrée **{owner}**."
+      "description": "La caméra `{camera}` appartient à l'entrée **{owner}**. L'entrée **{entry}** ne la prend pas en charge.\n\n- Pour utiliser cette caméra dans un autre mode, ouvre **{owner}** → *Configurer* et choisis-y le mode. Une seule entrée peut utiliser le mode entièrement local.\n- Pour utiliser cette caméra avec **{entry}**, supprime l'entrée **{owner}**."
     },
     "camera_not_in_account": {
       "title": "Aiwit : le compte n'a pas la caméra",
       "description": "Le compte Aiwit de **{entry}** n'a pas la caméra `{camera}`, ses entités sont donc indisponibles. L'appareil et son historique sont conservés.\n\n1. Dans l'application Aiwit, connecte-toi avec le compte propriétaire de la caméra et partage-la avec le compte utilisé dans Home Assistant.\n2. Accepte l'invitation avec ce compte si l'application le demande.\n3. Recharge l'intégration.\n\nTu peux aussi revenir au compte qui a la caméra : *Configurer*."
+    },
+    "port_80_busy": {
+      "title": "Aiwit : le port 80 est occupé",
+      "description": "Un autre programme utilise le port 80/tcp, donc la caméra ne peut pas envoyer les images de ses événements. Elle est réveillée une fois de plus pour une image, ce qui coûte de la batterie. Tout le reste fonctionne.\n\n- Libère le port 80 et recharge l'intégration, ou\n- laisse le reverse proxy du port 80 transmettre `/download/` à Home Assistant et active *Un reverse proxy sert le port 80* dans les réglages avancés."
+    },
+    "storage_host": {
+      "title": "Aiwit : l'hôte de stockage ne mène pas à Home Assistant",
+      "description": "Vu depuis Home Assistant, `{host}` ne mène pas à `{ip}`. La caméra ne doit donc pas téléverser d'images et elle est réveillée pour elles, ce qui coûte de la batterie. Une caméra qui a encore un ancien réglage peut envoyer ses prochaines images au stockage du fabricant sur Internet : elles quittent alors ton réseau.\n\nAjoute un enregistrement DNS statique sur ton routeur : `{host}` → `{ip}`. Si Home Assistant n'utilise pas le DNS du routeur, vérifie l'enregistrement depuis un autre appareil et active *La caméra atteint l'hôte de stockage* dans les réglages avancés. Ce message disparaît dès que le nom est correct ou qu'une image arrive."
+    },
+    "port_53_busy": {
+      "title": "Aiwit : le port 53 est déjà utilisé",
+      "description": "Un autre serveur DNS utilise le port 53, le mode entièrement local ne peut donc pas démarrer.\n\nArrête ce serveur DNS, ou choisis *Enregistrements DNS sur le routeur* dans les options de l'intégration. L'autre serveur DNS peut contenir les deux enregistrements."
+    },
+    "no_camera": {
+      "title": "Aiwit : la caméra n'atteint pas Home Assistant",
+      "description": "Home Assistant n'a pas de nouvelles de la caméra depuis au moins 15 minutes.\n\n- La batterie est peut-être vide, ou la caméra hors de portée du Wi-Fi.\n- Le nom `{host}` doit mener la caméra à `{ip}`.\n- Redémarre la caméra après une modification du réglage DNS.\n- La caméra doit pouvoir atteindre les ports de l'intégration, voir le README.\n\nCe message disparaît dès que la caméra donne de ses nouvelles."
+    },
+    "camera_crashed": {
+      "title": "Aiwit : la caméra a redémarré après un plantage",
+      "description": "La caméra a signalé que son dernier démarrage suivait un plantage. Si cela se reproduit, désactive *Images des appuis et des mouvements* dans les options et signale le problème avec les diagnostics de l'intégration. Ce message disparaît après trois démarrages de la caméra sans plantage."
+    },
+    "port_80_forbidden": {
+      "title": "Aiwit : le port 80 ne peut pas être ouvert",
+      "description": "Home Assistant n'a pas le droit d'ouvrir le port 80/tcp, donc la caméra ne peut pas envoyer les images de ses événements. Elle est réveillée une fois de plus pour une image, ce qui coûte de la batterie. Tout le reste fonctionne.\n\nDonne à Home Assistant l'autorisation d'ouvrir les ports inférieurs à 1024 (voir le README) et recharge l'intégration, ou laisse un reverse proxy sur le port 80 transmettre `/download/` à Home Assistant et active *Un reverse proxy sert le port 80* dans les réglages avancés."
+    },
+    "port_53_forbidden": {
+      "title": "Aiwit : le port 53 ne peut pas être ouvert",
+      "description": "Home Assistant n'a pas le droit d'ouvrir le port 53, le mode entièrement local ne peut donc pas démarrer.\n\nDonne à Home Assistant l'autorisation d'ouvrir les ports inférieurs à 1024 (voir le README), ou choisis *Enregistrements DNS sur le routeur* dans les options de l'intégration."
     }
   },
   "selector": {
     "mode": {
       "options": {
-        "cloud": "Cloud (par défaut)",
-        "full_local": "Entièrement local (sans le cloud)"
+        "cloud": "Cloud",
+        "full_local": "Entièrement local"
+      }
+    },
+    "dns": {
+      "options": {
+        "built_in": "Serveur DNS intégré",
+        "router": "Enregistrements DNS sur le routeur"
+      }
+    },
+    "notification": {
+      "options": {
+        "camera_paired_title": "Aiwit : caméra associée",
+        "camera_paired": "La caméra `{camera}` est associée au mode entièrement local. Toute autre caméra est refusée. Si ce n'est pas ta caméra, ouvre les options de l'intégration et oublie la caméra associée.",
+        "change_failed_title": "Aiwit : une modification n'a pas été appliquée",
+        "change_failed": "{reason} Valeur demandée : {value}.",
+        "change_waits_title": "Aiwit : une modification attend la caméra",
+        "change_waits": "La caméra ne s'est pas réveillée en 60 secondes, une modification de ses réglages n'est donc pas encore appliquée. Elle sera envoyée au prochain réveil de la caméra : à un appui sur la sonnette, à l'ouverture de la vue en direct, ou à un mouvement si la détection de mouvement est activée. Si cela se répète, vérifie la batterie et le Wi-Fi de la caméra."
       }
     }
   },
@@ -176,6 +290,205 @@
     },
     "ring_volume_offline": {
       "message": "La caméra est injoignable, le volume de la sonnerie n'a pas été changé."
+    },
+    "motion_sensitivity_unconfirmed": {
+      "message": "La caméra n'a pas confirmé le nouveau réglage de détection de mouvement."
+    },
+    "motion_sensitivity_refused": {
+      "message": "Le nouveau réglage de détection de mouvement a été refusé."
+    },
+    "motion_sensitivity_offline": {
+      "message": "La caméra est injoignable, le réglage de détection de mouvement n'a pas été changé."
+    },
+    "sd_format_running": {
+      "message": "Le formatage de la carte SD est déjà en cours."
+    },
+    "sd_format_offline": {
+      "message": "La caméra est injoignable, la carte SD n'a pas été formatée. Rien n'a été effacé."
+    },
+    "sd_format_unconfirmed": {
+      "message": "La caméra n'a pas confirmé le formatage de la carte SD. La carte a peut-être été effacée."
+    },
+    "sd_format_busy": {
+      "message": "La caméra est occupée par une vue en direct ou une lecture et n'a pas formaté la carte SD. Ferme-la et réessaie."
+    },
+    "sd_format_failed": {
+      "message": "La carte SD n'a pas pu être formatée."
+    },
+    "sd_format_no_card": {
+      "message": "La caméra n'a pas de carte SD."
+    },
+    "cloud_write_failed": {
+      "message": "Le cloud Aiwit a refusé la modification ou n'a pas pu être joint."
+    },
+    "entry_unloaded": {
+      "message": "L'entrée Aiwit a été déchargée."
+    },
+    "archive_without_account": {
+      "message": "Les clips ne peuvent pas être archivés : la caméra est en mode entièrement local sans compte Aiwit et n'a pas de clips dans le cloud."
+    },
+    "archive_unknown_device": {
+      "message": "L'appareil Aiwit est inconnu."
+    },
+    "archive_device_required": {
+      "message": "Indique l'UDID de l'appareil : les comptes Aiwit n'ont aucune caméra ou en ont plusieurs."
+    },
+    "archive_mount_missing": {
+      "message": "Le dossier {path} n'est pas disponible après {retries} tentatives."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "ring": {
+        "name": "Sonnette"
+      },
+      "motion": {
+        "name": "Mouvement"
+      },
+      "charging": {
+        "name": "En charge"
+      },
+      "connection": {
+        "name": "Connexion"
+      },
+      "awake": {
+        "name": "Éveillée"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Actualiser"
+      },
+      "test_image": {
+        "name": "Tester la récupération d'image"
+      },
+      "format_sd_card": {
+        "name": "Formater la carte SD"
+      }
+    },
+    "camera": {
+      "live_view": {
+        "name": "Vue en direct"
+      }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Sonnette",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Appui"
+            }
+          }
+        }
+      },
+      "motion_event": {
+        "name": "Mouvement",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "motion": "Mouvement"
+            }
+          }
+        }
+      }
+    },
+    "image": {
+      "last_event_image": {
+        "name": "Image du dernier événement"
+      }
+    },
+    "number": {
+      "ring_volume_setting": {
+        "name": "Volume de la sonnette"
+      },
+      "motion_delay": {
+        "name": "Délai de réaction au mouvement"
+      }
+    },
+    "select": {
+      "humanoid_detection": {
+        "name": "Détection humaine",
+        "state": {
+          "low": "Faible",
+          "standard": "Standard",
+          "high": "Haut"
+        }
+      }
+    },
+    "sensor": {
+      "battery": {
+        "name": "Batterie"
+      },
+      "rssi": {
+        "name": "Signal Wi‑Fi"
+      },
+      "ssid": {
+        "name": "SSID"
+      },
+      "nn_sens_level": {
+        "name": "Niveau de détection humaine"
+      },
+      "firmware": {
+        "name": "Micrologiciel"
+      },
+      "sd_size": {
+        "name": "Taille de la carte SD"
+      },
+      "sd_free": {
+        "name": "Espace libre de la carte SD"
+      },
+      "mcu_version": {
+        "name": "Version du MCU"
+      }
+    },
+    "switch": {
+      "motion_detection": {
+        "name": "Détection de mouvement"
+      },
+      "human_detection": {
+        "name": "Détection humaine"
+      }
+    }
+  },
+  "services": {
+    "archive_event_clip": {
+      "name": "Archiver le clip d'un événement",
+      "description": "Télécharge le clip cloud d'un appui ou d'un mouvement et le convertit en MP4.",
+      "fields": {
+        "device_udid": {
+          "name": "UDID de l'appareil",
+          "description": "UDID de la caméra. À omettre si le compte a exactement une caméra."
+        },
+        "event_type": {
+          "name": "Type d'événement",
+          "description": "Type de l'événement, comme dans aiwit_event."
+        },
+        "event_timestamp": {
+          "name": "Horodatage de l'événement",
+          "description": "Horodatage ISO-8601 de l'événement aiwit_event."
+        },
+        "output_root": {
+          "name": "Racine de l'archive",
+          "description": "Chemin absolu où Home Assistant peut écrire. Les clips vont dans un dossier YYYYMMDD par jour."
+        },
+        "require_mount": {
+          "name": "Montage requis",
+          "description": "Dossier qui doit exister avant l'archivage, par exemple un disque USB lent à démarrer. Il est attendu selon les tentatives et leur délai."
+        },
+        "delay": {
+          "name": "Délai initial",
+          "description": "Secondes à attendre avant de demander le clip au cloud."
+        },
+        "retries": {
+          "name": "Tentatives",
+          "description": "Nombre de tentatives si le clip n'est pas encore disponible."
+        },
+        "retry_delay": {
+          "name": "Délai entre tentatives",
+          "description": "Secondes entre deux tentatives."
+        }
+      }
     }
   }
 }

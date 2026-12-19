@@ -3,96 +3,65 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 
 from homeassistant.components.camera import (
     Camera,
     CameraEntityFeature,
 )
-from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.stream import Stream
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .cloud_live import CloudLive
-from .const import CONF_MAX_WATCH_MINUTES, DEFAULT_MAX_WATCH_MINUTES, DOMAIN
-from .coordinator import AiwitCoordinator
+from .const import CONF_MAX_WATCH_MINUTES, DEFAULT_MAX_WATCH_MINUTES
+from .coordinator import AiwitConfigEntry, AiwitCoordinator
+from .entity import AiwitEntity, async_add_per_camera
+from .keyframe import async_to_jpeg
 from .live import LiveView
-from .local.manager import LocalServer
 
-_LOGGER = logging.getLogger(__name__)
-
-JPEG_TIMEOUT = 10
 RTSP_SOCKET_TIMEOUT_US = 30_000_000
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    data = hass.data[DOMAIN][entry.entry_id]
-    coordinator: AiwitCoordinator = data["coordinator"]
-    local: LocalServer | None = data["local"]
+    coordinator = entry.runtime_data.coordinator
+    local = entry.runtime_data.local
     max_watch_minutes = entry.options.get(
         CONF_MAX_WATCH_MINUTES, DEFAULT_MAX_WATCH_MINUTES
     )
-    known: set[str] = set()
 
     @callback
-    def _add_local_camera() -> None:
-        udid = coordinator.local_udid
-        if udid is None or udid in known:
-            return
-        known.add(udid)
-        async_add_entities([AiwitCamera(coordinator, local, udid)])
+    def _create(udid: str) -> list[AiwitCamera]:
+        if local is None:
+            live = CloudLive(hass, coordinator, udid, max_watch_minutes)
+            return [AiwitCloudCamera(coordinator, live, udid)]
+        # The full-local mode serves one camera.
+        return [AiwitCamera(coordinator, local, udid)] if udid == coordinator.local_udid else []
 
-    @callback
-    def _add_cloud_cameras() -> None:
-        new = [udid for udid in coordinator.devices if udid not in known]
-        known.update(new)
-        async_add_entities(
-            AiwitCloudCamera(
-                coordinator, CloudLive(hass, coordinator, udid, max_watch_minutes), udid
-            )
-            for udid in new
-        )
-
-    add_cameras = _add_local_camera if local else _add_cloud_cameras
-    entry.async_on_unload(coordinator.async_add_listener(add_cameras))
-    add_cameras()
+    async_add_per_camera(entry, async_add_entities, _create)
 
 
-class AiwitCamera(CoordinatorEntity[AiwitCoordinator], Camera):
-    """Live view of the doorbell, with the last key frame as still image.
+class AiwitCamera(AiwitEntity, Camera):
+    """Live view of the doorbell; its still image is the latest picture of the camera.
 
     The doorbell runs on battery and sleeps. A client that opens the RTSP stream wakes it
     and waits there until the video arrives. Still images never wake it.
     """
 
-    _attr_has_entity_name = True
-    _attr_name = "Live view"
     _attr_supported_features = CameraEntityFeature.STREAM
 
     def __init__(
         self, coordinator: AiwitCoordinator, live: LiveView, udid: str
     ) -> None:
-        super().__init__(coordinator)
+        super().__init__(coordinator, udid, "camera", "live_view")
         Camera.__init__(self)
         self._live = live
         self._jpeg: bytes | None = None
         self._jpeg_keyframe: bytes | None = None
         self._jpeg_lock = asyncio.Lock()
-        self._attr_unique_id = f"{udid}_camera"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -129,40 +98,14 @@ class AiwitCamera(CoordinatorEntity[AiwitCoordinator], Camera):
     ) -> bytes | None:
         async with self._jpeg_lock:
             keyframe = self._live.hub.last_keyframe
+            if self._live.preview and self._live.preview[1] is keyframe:
+                return self._live.preview[0]
             if keyframe and keyframe != self._jpeg_keyframe:
-                jpeg = await self._async_to_jpeg(keyframe)
+                jpeg = await async_to_jpeg(self.hass, keyframe)
                 if jpeg:
                     self._jpeg = jpeg
                     self._jpeg_keyframe = keyframe
             return self._jpeg
-
-    async def _async_to_jpeg(self, keyframe: bytes) -> bytes | None:
-        try:
-            process = await asyncio.create_subprocess_exec(
-                get_ffmpeg_manager(self.hass).binary,
-                *("-hide_banner", "-loglevel", "error"),
-                *("-f", "h264", "-i", "pipe:0"),
-                *("-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except OSError as err:
-            _LOGGER.warning("Cannot run ffmpeg: %s", err)
-            return None
-        try:
-            async with asyncio.timeout(JPEG_TIMEOUT):
-                stdout, stderr = await process.communicate(keyframe)
-        except TimeoutError:
-            _LOGGER.debug("ffmpeg did not decode the key frame in time")
-            return None
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        if not stdout:
-            _LOGGER.debug("ffmpeg returned no image: %s", stderr.decode(errors="replace"))
-        return stdout or None
 
 
 class AiwitCloudCamera(AiwitCamera):

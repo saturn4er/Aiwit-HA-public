@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 import fakes
 import pytest
@@ -14,9 +15,9 @@ from homeassistant.core import HomeAssistant  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
 from custom_components.aiwit.const import DOMAIN  # noqa: E402
+from custom_components.aiwit.local.manager import BlockedPorts  # noqa: E402
 
 UID = "EKDB_00000000-0000-0000-0000-000000000000"
-PK = "0123456789abcdef"
 HA_IP = "192.0.2.10"
 
 ENTRY_DATA = {
@@ -31,11 +32,13 @@ LOCAL_OPTIONS = {
     "advertise_ip": HA_IP,
     "dns_server": True,
     "upstream_dns": "1.1.1.1",
-    "camera_host": "api.gdxp.com",
     "rtsp_port": 8654,
     "rtsp_lan": False,
     "max_watch_minutes": 10,
-    "pk": PK,
+    "event_pictures": True,
+    "motion_picture_interval": 5,
+    "proxy_port_80": False,
+    "storage_confirmed": False,
 }
 
 
@@ -66,12 +69,14 @@ def cloud() -> Generator[dict]:
     with (
         patch(f"{base}.start_background") as start,
         patch(f"{base}.login", return_value={"resultCode": 0}) as login,
+        patch(f"{base}.refresh_devices") as refresh,
         patch(f"{base}.list_clips", return_value={"content": {"items": []}}) as clips,
         patch(f"{base}.fetch_event_thumbnail_ex", return_value=None) as thumbnail,
     ):
         yield {
             "start": start,
             "login": login,
+            "refresh": refresh,
             "list_clips": clips,
             "thumbnail": thumbnail,
         }
@@ -87,10 +92,40 @@ def _network() -> Generator[None]:
         yield
 
 
+@pytest.fixture(autouse=True)
+def picture_folder(tmp_path: Path) -> Generator[Path]:
+    """Keep the pictures of a test out of the shared configuration folder."""
+    folder = tmp_path / "private"
+    with patch(
+        "custom_components.aiwit.picture_store.private_folder", return_value=folder
+    ):
+        yield folder
+
+
+@pytest.fixture(autouse=True)
+def blocked_ports() -> Generator[Mock]:
+    """Let the flows find every port free."""
+    with patch(
+        "custom_components.aiwit.config_flow.find_blocked_ports",
+        return_value=BlockedPorts([], []),
+    ) as find:
+        yield find
+
+
+@pytest.fixture(autouse=True)
+def router_dns() -> Generator[AsyncMock]:
+    """Let the router send every name to Home Assistant."""
+    with patch(
+        "custom_components.aiwit.local.manager.async_resolve", return_value={HA_IP}
+    ) as resolve:
+        yield resolve
+
+
 def make_entry(options: dict | None = None, **kwargs) -> MockConfigEntry:
     kwargs.setdefault("data", ENTRY_DATA)
     kwargs.setdefault("unique_id", kwargs["data"].get("username"))
     kwargs.setdefault("title", "Aiwit (user@example.com)")
+    kwargs.setdefault("minor_version", 3)
     return MockConfigEntry(domain=DOMAIN, options=options or {}, **kwargs)
 
 

@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import logging
-
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 import threading
-import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +16,7 @@ from . import aiwit_ts2_decode as ts2dec
 
 _LOGGER = logging.getLogger(__name__)
 
-# Un verrou par MP4 cible : plusieurs evenements PIR rapproches designent le
-# meme clip, on ne le telecharge/convertit qu'une fois (les autres attendent
-# puis constatent que le fichier existe).
+# Events close to each other belong to one clip, which is converted once.
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.Lock] = {}
 
@@ -60,41 +54,6 @@ def _clip_datetime(file_name: str) -> datetime | None:
         return None
 
 
-def _clip_items(data: dict[str, Any]) -> list[dict[str, Any]]:
-    content = data.get("content")
-    items = content.get("items") if isinstance(content, dict) else content
-    return [c for c in (items or []) if isinstance(c, dict) and c.get("fileName")]
-
-
-def find_latest_pk(
-    client: AiwitClient, device_udids: list[str], now: datetime, days: int = 7
-) -> str | None:
-    """Return the media key of the newest clip of the last days, if there is one.
-
-    ``now`` is an aware datetime in the Home Assistant timezone.
-    """
-    # Clips are filed by day, in local time or in UTC: look at both.
-    latest = max(now.date(), now.astimezone(timezone.utc).date())
-    for offset in range(days + 1):
-        day = (latest - timedelta(days=offset)).strftime("%Y%m%d")
-        clips = [
-            clip
-            for udid in device_udids
-            for clip in _clip_items(client.list_clips(udid, day))
-        ]
-        clips.sort(key=lambda c: Path(str(c["fileName"])).name, reverse=True)
-        for clip in clips:
-            pk = str(clip.get("pk") or "")
-            if is_valid_pk(pk):
-                return pk
-    return None
-
-
-def is_valid_pk(pk: str) -> bool:
-    """Tell whether pk is usable as an AES-128 key: 16 printable ASCII characters."""
-    return len(pk) == 16 and pk.isascii() and pk.isprintable()
-
-
 def _find_event_clip(
     client: AiwitClient,
     device_udid: str,
@@ -122,49 +81,6 @@ def _find_event_clip(
         )
         if clip:
             return clip
-    return None
-
-
-def archive_event_clip(
-    client: AiwitClient,
-    device_udid: str,
-    output_root: str,
-    event_type: str,
-    event_timestamp: str,
-    fps: int = 15,
-    retries: int = 8,
-    initial_delay: float = 20.0,
-    retry_delay: float = 15.0,
-) -> Path | None:
-    """Download and convert the cloud clip corresponding to one event.
-
-    Le cloud Aiwit publie le clip APRES la fin de l'enregistrement (souvent
-    30 a 90 s apres l'evenement) : 3 essais a 5 s (ancien defaut) abandonnaient
-    trop tot et laissaient des trous dans l'archive.
-    """
-    event_dt = _event_datetime(event_timestamp)
-    if initial_delay > 0:
-        time.sleep(initial_delay)
-
-    last_error: Exception | None = None
-    attempts = max(1, retries)
-    for attempt in range(attempts):
-        try:
-            clip = _find_event_clip(client, device_udid, event_dt, event_type)
-            if clip:
-                return _download_and_convert(client, clip, Path(output_root), fps)
-            _LOGGER.debug(
-                "Aiwit: clip de l'event %s/%s pas encore publie (essai %d/%d)",
-                device_udid, event_type, attempt + 1, attempts,
-            )
-        except Exception as err:  # noqa: BLE001
-            last_error = err
-            _LOGGER.debug("Aiwit: archive essai %d/%d: %s", attempt + 1, attempts, err)
-        if attempt + 1 < attempts:
-            time.sleep(retry_delay)
-
-    if last_error:
-        raise last_error
     return None
 
 
@@ -214,15 +130,8 @@ def _do_download_and_convert(
         raise RuntimeError(msg)
 
     try:
-        _LOGGER.debug(
-            "Aiwit: download clip %s bucket=%s endpoint=%s pk=%s…",
-            file_name,
-            bucket,
-            endpoint,
-            pk[:4] + "…",
-        )
         raw = client.fetch_oss_object(bucket, endpoint, file_name)
-        _LOGGER.info("Aiwit: downloaded %d bytes, decrypt…", len(raw))
+        _LOGGER.debug("Downloaded %d bytes of a clip", len(raw))
 
         if len(raw) < 200:
             raise RuntimeError(f"OSS returned tiny payload ({len(raw)} bytes)")
@@ -267,13 +176,11 @@ def _do_download_and_convert(
 
     except Exception as err:
         err_path.write_text(
-            f"{type(err).__name__}: {err}\nfileName={file_name}\n",
+            f"{type(err).__name__}\nfileName={file_name}\n",
             encoding="utf-8",
         )
-        _LOGGER.exception("Aiwit: archive failed for %s", file_name)
+        _LOGGER.error("Cannot archive the clip %s: %s", file_name, type(err).__name__)
         raise
-
-
 
 
 def _save_thumbnail_next_to_mp4(
@@ -290,4 +197,4 @@ def _save_thumbnail_next_to_mp4(
         tmp.write_bytes(data)
         tmp.replace(jpg_path)
     except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Aiwit: vignette a cote du mp4 impossible (%s): %s", mp4_path.name, err)
+        _LOGGER.debug("Cannot save the thumbnail of a clip: %s", type(err).__name__)

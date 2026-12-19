@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
+import logging
+from typing import TYPE_CHECKING
+
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
 
 from .const import CONF_LOCAL_UDID, CONF_MODE, DOMAIN, MODE_FULL_LOCAL
+
+if TYPE_CHECKING:
+    from .coordinator import AiwitConfigEntry, AiwitData
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def loaded_data(entry: AiwitConfigEntry) -> AiwitData | None:
+    """Return what the entry runs, None while it is not set up."""
+    if entry.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS):
+        return None
+    return getattr(entry, "runtime_data", None)
 
 
 def known_udids(hass: HomeAssistant, entry: ConfigEntry) -> list[str]:
@@ -39,11 +54,11 @@ def _has_claim(hass: HomeAssistant, entry: ConfigEntry, udid: str) -> bool:
         CONF_LOCAL_UDID
     ):
         return True
-    loaded = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    return bool(loaded) and udid in loaded["coordinator"].devices
+    data = loaded_data(entry)
+    return bool(data) and udid in data.coordinator.devices
 
 
-def _find_owner(hass: HomeAssistant, udid: str) -> ConfigEntry | None:
+def find_owner(hass: HomeAssistant, udid: str) -> ConfigEntry | None:
     """Return the entry that the camera belongs to.
 
     Registered devices and the order of the entries decide, so the answer is the same
@@ -64,10 +79,16 @@ def _issue_prefix(entry: ConfigEntry) -> str:
 def async_may_serve(hass: HomeAssistant, entry: ConfigEntry, udid: str) -> bool:
     """Tell whether the entry may serve the camera; a repair issue explains a refusal."""
     issue_id = f"{_issue_prefix(entry)}{udid}"
-    owner = _find_owner(hass, udid)
+    owner = find_owner(hass, udid)
     if owner is None or owner.entry_id == entry.entry_id:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
         return True
+    if ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None:
+        _LOGGER.warning(
+            "The camera %s belongs to another Aiwit entry, which alone serves it. See the "
+            "repairs of Home Assistant",
+            udid[-8:],
+        )
     ir.async_create_issue(
         hass,
         DOMAIN,
@@ -116,10 +137,9 @@ def async_camera_found(hass: HomeAssistant, entry: ConfigEntry, udid: str) -> No
 
 @callback
 def async_clear_issues(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Delete the repair issues about the cameras of the entry."""
-    prefix = (_issue_prefix(entry), _missing_prefix(entry))
+    """Delete the repair issues of the entry."""
     for domain, issue_id in list(ir.async_get(hass).issues):
-        if domain == DOMAIN and issue_id.startswith(prefix):
+        if domain == DOMAIN and entry.entry_id in issue_id:
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
@@ -142,3 +162,17 @@ def async_remove_camera(hass: HomeAssistant, entry: ConfigEntry, udid: str) -> N
             )
         else:
             registry.async_remove_device(device.id)
+
+
+@callback
+def async_forget_camera(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the paired camera from the entry unless its account has the camera too."""
+    uid = expected_camera(hass, entry)
+    if uid is None:
+        return
+    data = loaded_data(entry)
+    client = data.client if data else None
+    is_paired = uid == entry.data.get(CONF_LOCAL_UDID)
+    if client and (not is_paired or uid in client.known_devices):
+        return
+    async_remove_camera(hass, entry, uid)

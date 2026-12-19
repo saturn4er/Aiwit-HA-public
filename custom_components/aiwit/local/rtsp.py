@@ -1,4 +1,4 @@
-"""Fan-out of the live video stream and an RTSP 1.0 server for it."""
+"""Fan-out of the live stream and an RTSP 1.0 server for it."""
 from __future__ import annotations
 
 import asyncio
@@ -9,17 +9,19 @@ import secrets
 import struct
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 from weakref import WeakSet
 
+from .dns import is_local_client
 from .media import (
     NAL_FU_A,
     NAL_IDR,
     NAL_PPS,
     NAL_SPS,
     NAL_STAP_A,
+    AudioPacket,
     VideoPacket,
     split_stap,
     starts_keyframe,
@@ -35,10 +37,29 @@ _MAX_QUEUE_PACKETS = 8000
 _MAX_QUEUE_TICKS = 10 * 90_000
 
 _DESCRIBE_TIMEOUT = 30.0
+_AUDIO_TIMEOUT = 1.5
+_AUDIO_FRAME = 1024 * 90_000 // 8000  # 128 ms in ticks
+_MAX_AUDIO_LAG = 45_000
+_SILENCE = bytes.fromhex("01182007")  # AAC-LC, 8 kHz, mono
 _REQUEST_TIMEOUT = 60.0
 _WRITE_TIMEOUT = 10.0
 _MAX_BODY = 64 * 1024
-_PAYLOAD_TYPE = 96
+_MAX_CLIENTS = 16
+_VIDEO, _AUDIO = 0, 1  # track IDs
+_PAYLOAD_TYPES = {_VIDEO: 96, _AUDIO: 97}
+_VIDEO_CLOCK = 90_000
+_AUDIO_CLOCK = 8000
+_REPORT_INTERVAL = 5 * _VIDEO_CLOCK
+_NTP_EPOCH = 2_208_988_800  # seconds from 1900 to 1970
+_CNAME = b"aiwit"
+_AUDIO_SDP = (
+    "m=audio 0 RTP/AVP 97",
+    f"a=rtpmap:97 MPEG4-GENERIC/{_AUDIO_CLOCK}/1",
+    # 1588 is the AudioSpecificConfig of AAC-LC, 8 kHz, mono.
+    "a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;"
+    "indexlength=3;indexdeltalength=3;config=1588",
+    f"a=control:trackID={_AUDIO}",
+)
 _METHODS = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER"
 _REASONS = {
     200: "OK",
@@ -52,19 +73,31 @@ _REASONS = {
 }
 
 
+type MediaPacket = VideoPacket | AudioPacket
+
+
+def _ticks_between(start: int, end: int) -> int:
+    """Signed distance of two 32-bit timestamps."""
+    return ((end - start + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+
+
 class _Subscription:
     """Bounded packet queue of one consumer; ends when the camera goes silent."""
 
-    def __init__(self, hub: VideoHub, backlog: list[VideoPacket]) -> None:
+    def __init__(self, hub: VideoHub, backlog: list[MediaPacket]) -> None:
         self._hub = hub
         self._queue = deque(backlog)
         self._wakeup = asyncio.Event()
         self._created = time.monotonic()
         self.waiting_for_keyframe = not backlog
 
-    def offer(self, packets: list[VideoPacket]) -> None:
+    @property
+    def next_timestamp(self) -> int | None:
+        return self._queue[0].timestamp if self._queue else None
+
+    def offer(self, packets: list[MediaPacket]) -> None:
         self._queue.extend(packets)
-        span = (self._queue[-1].timestamp - self._queue[0].timestamp) & 0xFFFFFFFF
+        span = _ticks_between(self._queue[0].timestamp, self._queue[-1].timestamp)
         if len(self._queue) > _MAX_QUEUE_PACKETS or (
             len(self._queue) > len(packets) and span > _MAX_QUEUE_TICKS
         ):
@@ -75,7 +108,7 @@ class _Subscription:
     def __aiter__(self) -> _Subscription:
         return self
 
-    async def __anext__(self) -> VideoPacket:
+    async def __anext__(self) -> MediaPacket:
         while not self._queue:
             self._wakeup.clear()
             deadline = max(self._created, self._hub.last_packet_at) + self._hub.idle_timeout
@@ -90,20 +123,31 @@ class _Subscription:
 
 
 class VideoHub:
-    """Keeps the parameter sets and the current GOP, and feeds subscribers."""
+    """Keeps the parameter sets and the current GOP, and feeds subscribers.
+
+    Only video decides whether the stream is live and where a subscriber starts. Once the
+    camera has sent sound, the sound has no pauses: silence keeps it close behind the video.
+    """
 
     def __init__(self, *, idle_timeout: float = _IDLE_TIMEOUT) -> None:
         self.idle_timeout = idle_timeout
         self.last_packet_at = float("-inf")
         self._sps: bytes | None = None
         self._pps: bytes | None = None
-        self._gop: list[VideoPacket] = []
+        self._gop: list[MediaPacket] = []
         self._gop_has_idr = False
         self._idr: bytearray | None = None
         self._last: VideoPacket | None = None
         self._keyframe: bytes | None = None
         self._subscribers: WeakSet[_Subscription] = WeakSet()
         self._ready = asyncio.Event()
+        self._has_audio = False
+        self._expects_audio = True
+        self._is_mute = False
+        self._next_audio: int | None = None  # timestamp after the last frame of the sound
+        self._fills_pause = False
+        self._audio_arrived = asyncio.Event()
+        self._aborted = False
         self._viewers = 0
 
     @property
@@ -139,13 +183,37 @@ class VideoHub:
         if self.is_live and self._gop_has_idr:
             return True
         self._ready.clear()
+        self._aborted = False
         try:
             await asyncio.wait_for(self._ready.wait(), timeout)
         except TimeoutError:
             return False
-        return True
+        return not self._aborted
 
-    def subscribe(self) -> AsyncIterator[VideoPacket]:
+    @property
+    def has_audio(self) -> bool:
+        """Whether the camera has ever sent sound."""
+        return self._has_audio
+
+    def expect_audio(self, expected: bool) -> None:
+        """Tell whether the current session can bring sound."""
+        self._expects_audio = expected
+
+    async def wait_audio(self, timeout: float) -> bool:
+        """Wait for the first sound of the camera; only one wait lasts the full timeout."""
+        if self._expects_audio and not self._has_audio and not self._is_mute:
+            try:
+                await asyncio.wait_for(self._audio_arrived.wait(), timeout)
+            except TimeoutError:
+                self._is_mute = True
+        return self._has_audio
+
+    def abort_waiting(self) -> None:
+        """Tell everyone who waits for the stream that it will not start."""
+        self._aborted = True
+        self._ready.set()
+
+    def subscribe(self) -> _Subscription:
         backlog = list(self._gop) if self.is_live and self._gop_has_idr else []
         subscription = _Subscription(self, backlog)
         self._subscribers.add(subscription)
@@ -157,6 +225,8 @@ class VideoHub:
         if not self.is_live:
             self._gop = []
             self._gop_has_idr = False
+            self._fills_pause = False
+            self._next_audio = pkt.timestamp if self._has_audio else None
         self.last_packet_at = time.monotonic()
         last, self._last = self._last, pkt
         unit_start = last is None or last.marker or last.timestamp != pkt.timestamp
@@ -185,7 +255,37 @@ class VideoHub:
                 subscriber.waiting_for_keyframe = False
                 subscriber.offer(self._gop)
         if keyframe_started:
+            self._aborted = False
             self._ready.set()
+        self._fill_pause(pkt.timestamp, _MAX_AUDIO_LAG)
+
+    def push_audio(self, pkt: AudioPacket) -> None:
+        if not self.is_live:
+            return
+        if self._fills_pause and _ticks_between(self._next_audio, pkt.timestamp) < 0:
+            return
+        self._has_audio = True
+        self._fill_pause(pkt.timestamp, _AUDIO_FRAME - 1)
+        self._fills_pause = False
+        self._next_audio = pkt.timestamp + _AUDIO_FRAME & 0xFFFFFFFF
+        self._audio_arrived.set()
+        self._add_audio(pkt)
+
+    def _fill_pause(self, timestamp: int, max_lag: int) -> None:
+        """Add silence until the sound is at most max_lag ticks behind a timestamp."""
+        if self._next_audio is None:
+            return
+        while _ticks_between(self._next_audio, timestamp) > max_lag:
+            self._fills_pause = True
+            self._add_audio(AudioPacket(_SILENCE, self._next_audio))
+            self._next_audio = self._next_audio + _AUDIO_FRAME & 0xFFFFFFFF
+
+    def _add_audio(self, pkt: AudioPacket) -> None:
+        if self._gop:
+            self._gop.append(pkt)
+        for subscriber in list(self._subscribers):
+            if not subscriber.waiting_for_keyframe:
+                subscriber.offer([pkt])
 
     def _inspect(self, pkt: VideoPacket) -> bool:
         """Record parameter sets and IDR data; tell whether the packet carries IDR data."""
@@ -247,6 +347,64 @@ class _Request:
         self.headers = headers
 
 
+class _Track:
+    """RTP state of one track of a client."""
+
+    def __init__(self, track_id: int, channels: tuple[int, int]) -> None:
+        self.channels = channels
+        self.ssrc = secrets.randbits(32)
+        self.sequence = secrets.randbits(16)
+        self.start = secrets.randbits(31)
+        self._payload_type = _PAYLOAD_TYPES[track_id]
+        self._clock = _AUDIO_CLOCK if track_id == _AUDIO else _VIDEO_CLOCK
+        self._packets = 0
+        self._octets = 0
+
+    def rtp_time(self, position: int) -> int:
+        """RTP timestamp of a position, in 90 kHz ticks since the start of playback."""
+        return self.start + position * self._clock // _VIDEO_CLOCK & 0xFFFFFFFF
+
+    def packet(self, payload: bytes, position: int, marker: bool) -> bytes:
+        """Build the interleaved RTP packet."""
+        header = struct.pack(
+            ">BBHII",
+            0x80,
+            marker << 7 | self._payload_type,
+            self.sequence,
+            self.rtp_time(position),
+            self.ssrc,
+        )
+        self.sequence = self.sequence + 1 & 0xFFFF
+        self._packets += 1
+        self._octets += len(payload)
+        return _interleave(self.channels[0], header + payload)
+
+    def report(self, position: int, wall_time: float) -> bytes:
+        """Build the RTCP packet that ties a position to the wall clock."""
+        seconds = int(wall_time)
+        report = struct.pack(
+            ">BBHIIIIII",
+            0x80,
+            200,
+            6,
+            self.ssrc,
+            seconds + _NTP_EPOCH & 0xFFFFFFFF,
+            int((wall_time - seconds) * 2**32),
+            self.rtp_time(position),
+            self._packets & 0xFFFFFFFF,
+            self._octets & 0xFFFFFFFF,
+        )
+        # All tracks of a client share one CNAME.
+        chunk = struct.pack(">IBB", self.ssrc, 1, len(_CNAME)) + _CNAME
+        chunk += bytes(4 - len(chunk) % 4)
+        description = struct.pack(">BBH", 0x81, 202, len(chunk) // 4) + chunk
+        return _interleave(self.channels[1], report + description)
+
+
+def _interleave(channel: int, data: bytes) -> bytes:
+    return struct.pack(">cBH", b"$", channel, len(data)) + data
+
+
 class _Connection:
     """One RTSP client."""
 
@@ -261,9 +419,8 @@ class _Connection:
         self._reader = reader
         self._writer = writer
         self._session = secrets.token_hex(8)
-        self._channel: int | None = None
-        self._ssrc = secrets.randbits(32)
-        self._sequence = secrets.randbits(16)
+        self._tracks: dict[int, _Track] = {}
+        self._start: int | None = None  # timestamp of the first packet to play
         self._player: asyncio.Task | None = None
 
     async def run(self) -> None:
@@ -337,9 +494,15 @@ class _Connection:
 
     async def _describe(self, request: _Request) -> None:
         with self._hub.viewer():
-            if not self._hub.is_live:
-                self._server.request_stream()
-            ready = await self._wait_for_stream()
+            expected = self._hub.is_live or self._server.request_stream()
+            ready = expected and await self._unless_closed(
+                self._hub.wait_ready(self._server.describe_timeout)
+            )
+            has_audio = (
+                ready
+                and self._server.audio
+                and await self._unless_closed(self._hub.wait_audio(_AUDIO_TIMEOUT))
+            )
         parameters = self._hub.parameter_sets
         if not ready or parameters is None:
             await self._respond(request, 503)
@@ -347,7 +510,7 @@ class _Connection:
         sps, pps = parameters
         sprop = ",".join(base64.b64encode(nal).decode() for nal in (sps, pps))
         fmtp = (
-            f"a=fmtp:{_PAYLOAD_TYPE} packetization-mode=1;"
+            "a=fmtp:96 packetization-mode=1;"
             f"profile-level-id={sps[1:4].hex().upper()};sprop-parameter-sets={sprop}"
         )
         body = "\r\n".join(
@@ -358,10 +521,11 @@ class _Connection:
                 "c=IN IP4 0.0.0.0",
                 "t=0 0",
                 "a=control:*",
-                f"m=video 0 RTP/AVP {_PAYLOAD_TYPE}",
-                f"a=rtpmap:{_PAYLOAD_TYPE} H264/90000",
+                "m=video 0 RTP/AVP 96",
+                f"a=rtpmap:96 H264/{_VIDEO_CLOCK}",
                 fmtp,
-                "a=control:trackID=0",
+                f"a=control:trackID={_VIDEO}",
+                *(_AUDIO_SDP if has_audio else ()),
                 "",
             )
         ).encode()
@@ -371,8 +535,9 @@ class _Connection:
         }
         await self._respond(request, 200, headers, body)
 
-    async def _wait_for_stream(self) -> bool:
-        ready = asyncio.create_task(self._hub.wait_ready(self._server.describe_timeout))
+    async def _unless_closed(self, condition: Coroutine[None, None, bool]) -> bool:
+        """Wait for a condition of the stream as long as the client stays."""
+        ready = asyncio.create_task(condition)
         closed = asyncio.create_task(self._reader.closed.wait())
         try:
             await asyncio.wait((ready, closed), return_when=asyncio.FIRST_COMPLETED)
@@ -387,56 +552,96 @@ class _Connection:
         if self._player is not None:
             await self._respond(request, 455)
             return
-        channels = _interleaved_channels(request.headers.get("transport", ""))
-        if channels is None:
+        track_id = self._server.track_id(request.url) or _VIDEO
+        channels = _interleaved_channels(
+            request.headers.get("transport", ""), default=2 * track_id
+        )
+        taken = {
+            channel
+            for other, track in self._tracks.items()
+            if other != track_id
+            for channel in track.channels
+        }
+        if channels is None or taken.intersection(channels):
             await self._respond(request, 461)
             return
-        self._channel = channels[0]
+        track = self._tracks[track_id] = _Track(track_id, channels)
         transport = (
-            f"RTP/AVP/TCP;unicast;interleaved={channels[0]}-{channels[1]};ssrc={self._ssrc:08X}"
+            f"RTP/AVP/TCP;unicast;interleaved={channels[0]}-{channels[1]};ssrc={track.ssrc:08X}"
         )
         await self._respond(
             request, 200, {"Transport": transport, "Session": f"{self._session};timeout=60"}
         )
 
     async def _play(self, request: _Request) -> None:
-        if self._channel is None:
+        if not self._tracks:
             await self._respond(request, 455)
             return
         headers = {"Session": self._session}
-        if self._player is None:
-            url = request.url.rstrip("/")
-            headers["RTP-Info"] = f"url={url}/trackID=0;seq={self._sequence}"
+        if self._player is not None:
+            await self._respond(request, 200, headers)
+            return
+        subscription = self._hub.subscribe()
+        start = subscription.next_timestamp
+        if start is not None:
+            self._start_at(start)
+        url = request.url.rstrip("/")
+        headers["RTP-Info"] = ",".join(
+            f"url={url}/trackID={track_id};seq={track.sequence}"
+            + ("" if start is None else f";rtptime={track.rtp_time(0)}")
+            for track_id, track in sorted(self._tracks.items())
+        )
         await self._respond(request, 200, headers)
-        if self._player is None:
-            self._player = asyncio.create_task(self._stream(self._channel))
+        self._player = asyncio.create_task(self._stream(subscription))
 
-    async def _stream(self, channel: int) -> None:
+    def _start_at(self, timestamp: int) -> None:
+        self._start = timestamp
+        if _VIDEO in self._tracks:
+            self._tracks[_VIDEO].start = timestamp
+
+    async def _stream(self, subscription: _Subscription) -> None:
         with self._hub.viewer():
-            await self._send_packets(channel)
+            await self._send_packets(subscription)
 
-    async def _send_packets(self, channel: int) -> None:
+    async def _send_packets(self, subscription: _Subscription) -> None:
         try:
-            async for packet in self._hub.subscribe():
-                header = struct.pack(
-                    ">cBHBBHII",
-                    b"$",
-                    channel,
-                    12 + len(packet.payload),
-                    0x80,
-                    packet.marker << 7 | _PAYLOAD_TYPE,
-                    self._sequence,
-                    packet.timestamp,
-                    self._ssrc,
-                )
-                self._sequence = self._sequence + 1 & 0xFFFF
-                self._writer.write(header + packet.payload)
+            async for data in self._packetize(subscription):
+                self._writer.write(data)
                 await asyncio.wait_for(self._writer.drain(), _WRITE_TIMEOUT)
         except (OSError, TimeoutError) as err:
             _LOGGER.debug("RTSP client dropped: %r", err)
             self._writer.transport.abort()
         else:
             self._writer.close()
+
+    async def _packetize(self, subscription: _Subscription) -> AsyncIterator[bytes]:
+        """Turn the stream into interleaved packets of the tracks that the client has set up."""
+        wall_time = None
+        position = next_report = 0
+        last = self._start
+        async for packet in subscription:
+            if wall_time is None:
+                wall_time = time.time()
+            if last is None:
+                self._start_at(packet.timestamp)
+                last = packet.timestamp
+            position += _ticks_between(last, packet.timestamp)
+            last = packet.timestamp
+            is_audio = isinstance(packet, AudioPacket)
+            track = self._tracks.get(_AUDIO if is_audio else _VIDEO)
+            # Sound from before the first picture has no place in the stream.
+            if track is None or position < 0:
+                continue
+            if len(self._tracks) > 1 and position >= next_report:
+                next_report = position + _REPORT_INTERVAL
+                for reported in self._tracks.values():
+                    yield reported.report(position, wall_time + position / _VIDEO_CLOCK)
+            if is_audio:
+                # One access unit: the length of the headers in bits, its size and index 0.
+                header = struct.pack(">HH", 16, len(packet.payload) << 3)
+                yield track.packet(header + packet.payload, position, True)
+            else:
+                yield track.packet(packet.payload, position, packet.marker)
 
     async def _respond(
         self,
@@ -454,7 +659,7 @@ class _Connection:
         await asyncio.wait_for(self._writer.drain(), _WRITE_TIMEOUT)
 
 
-def _interleaved_channels(transport: str) -> tuple[int, int] | None:
+def _interleaved_channels(transport: str, default: int) -> tuple[int, int] | None:
     """Pick the interleaved channels from a Transport header, None if TCP is not offered."""
     for offer in transport.split(","):
         protocol, *parameters = (part.strip() for part in offer.split(";"))
@@ -469,7 +674,7 @@ def _interleaved_channels(transport: str) -> tuple[int, int] | None:
                 return None
             channels = int(first), int(second) if second else int(first) + 1
             return channels if max(channels) <= 255 else None
-        return 0, 1
+        return default, default + 1
     return None
 
 
@@ -483,11 +688,13 @@ class RtspServer:
         host: str = "127.0.0.1",
         port: int = 8654,
         path: str = "/aiwit",
-        on_demand: Callable[[], None] | None = None,
+        on_demand: Callable[[], bool | None] | None = None,
         describe_timeout: float = _DESCRIBE_TIMEOUT,
+        audio: bool = False,
     ) -> None:
         self.hub = hub
         self.describe_timeout = describe_timeout
+        self.audio = audio
         self._on_demand = on_demand
         self._host = host
         self._port = port
@@ -502,18 +709,27 @@ class RtspServer:
             return self._port
         return self._server.sockets[0].getsockname()[1]
 
-    def request_stream(self) -> None:
-        """Ask the owner to start the stream."""
+    def request_stream(self) -> bool:
+        """Ask the owner to start the stream; only an answer of False is a refusal."""
         if self._on_demand is None:
-            return
+            return True
         try:
-            self._on_demand()
+            return self._on_demand() is not False
         except Exception:
             _LOGGER.exception("Failed to request the stream")
+            return True
 
     def serves(self, url: str) -> bool:
         path = urlsplit(url).path.rstrip("/")
-        return path in (self._path, f"{self._path}/trackID=0")
+        return path == self._path or self.track_id(url) is not None
+
+    def track_id(self, url: str) -> int | None:
+        """Return the track that a URL names."""
+        path = urlsplit(url).path.rstrip("/")
+        for track_id in (_VIDEO, _AUDIO) if self.audio else (_VIDEO,):
+            if path == f"{self._path}/trackID={track_id}":
+                return track_id
+        return None
 
     async def start(self) -> None:
         self._server = await asyncio.get_running_loop().create_server(
@@ -535,6 +751,14 @@ class RtspServer:
         await server.wait_closed()
 
     def _accept(self, reader: _ClientReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        if (
+            not peer
+            or not is_local_client(peer[0])
+            or len(self._clients) >= _MAX_CLIENTS
+        ):
+            writer.transport.abort()
+            return
         task = asyncio.create_task(self._serve(reader, writer))
         self._clients[task] = writer
         task.add_done_callback(self._clients.pop)

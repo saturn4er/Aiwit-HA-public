@@ -57,6 +57,12 @@ async def test_sleeping_camera_stays_available(hass, camera_id) -> None:
     assert dr.async_get(hass).async_get(device_id).identifiers == {(DOMAIN, UID)}
 
 
+async def test_sound_reaches_the_hub(hass, camera_id, hub) -> None:
+    fakes.MediaReceiver.last().kwargs["on_audio"]("sound")
+    assert hub.sounds == ["sound"]
+    assert fakes.RtspServer.last().kwargs["audio"]
+
+
 async def test_streaming_follows_the_video(hass, camera_id, hub) -> None:
     on_video = fakes.MediaReceiver.last().kwargs["on_video"]
     packet = fakes.VideoPacket(b"\x65", 0, True)
@@ -101,7 +107,7 @@ async def test_camera_is_kept_when_the_mode_changes(hass, camera_id) -> None:
     )
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
-    hass.data[DOMAIN][entry.entry_id]["client"].on_state(UID, {"state": 2})
+    entry.runtime_data.client.on_state(UID, {"state": 2})
     await settle(hass)
     assert hass.states.get(camera_id).state == "idle"
     assert fakes.FakeServer.running_types() == {fakes.RtspServer}

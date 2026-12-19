@@ -1,57 +1,51 @@
-"""Ring volume of the doorbell."""
+"""Numbers: ring volume and how fast the camera reacts to motion."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 import logging
 from typing import Any
 
-from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.number import (
+    NumberExtraStoredData,
+    NumberMode,
+    RestoreNumber,
+)
 from homeassistant.const import PERCENTAGE, EntityCategory
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import AiwitCoordinator
+from .const import MOTION_DELAY_MAX, MOTION_DELAY_MIN
+from .coordinator import AiwitConfigEntry, AiwitCoordinator
+from .entity import AiwitEntity, async_add_per_camera
 from .local.manager import LocalServer
+from .motion import AiwitMotionEntity
 
 _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    data = hass.data[DOMAIN][entry.entry_id]
-    coordinator: AiwitCoordinator = data["coordinator"]
-    local: LocalServer | None = data["local"]
-    known: set[str] = set()
+    data = entry.runtime_data
+    coordinator = data.coordinator
 
-    @callback
-    def _add_for_devices() -> None:
-        new = [udid for udid in coordinator.devices if udid not in known]
-        known.update(new)
-        async_add_entities(
-            AiwitRingVolume(
-                coordinator, udid, local if udid == coordinator.local_udid else None
-            )
-            for udid in new
-        )
+    def _create(udid: str) -> list[AiwitEntity]:
+        local = data.local if udid == coordinator.local_udid else None
+        return [
+            AiwitRingVolume(coordinator, udid, local),
+            AiwitMotionDelay(coordinator, udid, local),
+        ]
 
-    entry.async_on_unload(coordinator.async_add_listener(_add_for_devices))
-    _add_for_devices()
+    async_add_per_camera(entry, async_add_entities, _create)
 
 
-class AiwitRingVolume(CoordinatorEntity[AiwitCoordinator], NumberEntity):
-    """Shows the volume that the camera reported last, not the requested one."""
+class AiwitRingVolume(AiwitEntity, RestoreNumber):
+    """Shows the volume that waits for the camera, or else the one it reported last."""
 
-    _attr_has_entity_name = True
-    _attr_name = "Ring volume"
-    _attr_icon = "mdi:volume-high"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_mode = NumberMode.SLIDER
     _attr_native_min_value = 0
@@ -62,27 +56,39 @@ class AiwitRingVolume(CoordinatorEntity[AiwitCoordinator], NumberEntity):
     def __init__(
         self, coordinator: AiwitCoordinator, udid: str, local: LocalServer | None
     ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
+        super().__init__(coordinator, udid, "ring_volume_setting")
         self._local = local
-        self._attr_unique_id = f"{udid}_ring_volume_setting"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if last and last.native_value is not None:
+            self.coordinator.async_restore(
+                self._udid, "ring_volume", int(last.native_value)
+            )
+        if self._local:
+            self._local.restore_settings()
 
     @property
     def native_value(self) -> int | None:
-        device = self.coordinator.devices.get(self._udid)
-        return device.ring_volume if device else None
+        pending = self._local.pending_volume if self._local else None
+        return self._dev.ring_volume if pending is None else pending
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        if self._local is None:
-            return None
-        return {"pending_volume": self._local.pending_volume}
+    def extra_restore_state_data(self) -> NumberExtraStoredData:
+        """Store the confirmed volume: a restart discards a waiting one."""
+        return replace(
+            super().extra_restore_state_data, native_value=self._dev.ring_volume
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attributes = {"reported_volume": self._dev.ring_volume}
+        if self._local:
+            pending = self._local.pending_volume
+            attributes["pending"] = pending is not None
+            attributes["pending_volume"] = pending
+        return attributes
 
     async def async_set_native_value(self, value: float) -> None:
         volume = int(value)
@@ -114,4 +120,48 @@ class AiwitRingVolume(CoordinatorEntity[AiwitCoordinator], NumberEntity):
                 client.update_properties_rest, self._udid, {"ring_volume": volume}
             )
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("The cloud did not store the volume: %s", err)
+            _LOGGER.debug("The cloud did not store the volume: %s", type(err).__name__)
+
+
+class AiwitMotionDelay(AiwitMotionEntity, RestoreNumber):
+    """How slowly the camera reacts to motion.
+
+    With the motion detection off it holds the value for the next time it is turned on.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_mode = NumberMode.SLIDER
+    _attr_native_min_value = MOTION_DELAY_MIN
+    _attr_native_max_value = MOTION_DELAY_MAX
+    _attr_native_step = 1
+
+    def __init__(
+        self, coordinator: AiwitCoordinator, udid: str, local: LocalServer | None
+    ) -> None:
+        super().__init__(coordinator, udid, "motion_delay", local)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if last and last.native_value is not None:
+            self.coordinator.async_restore(
+                self._udid, "motion_delay", int(last.native_value)
+            )
+
+    @property
+    def native_value(self) -> int | None:
+        return self._pending or self._dev.motion_delay
+
+    @property
+    def extra_restore_state_data(self) -> NumberExtraStoredData:
+        """Store the confirmed delay: a restart discards a waiting one."""
+        return replace(
+            super().extra_restore_state_data, native_value=self._dev.motion_delay
+        )
+
+    async def async_set_native_value(self, value: float) -> None:
+        if self._wanted_level == 0:
+            self._dev.motion_delay = int(value)
+            self.async_write_ha_state()
+        else:
+            await self._async_set_level(int(value))

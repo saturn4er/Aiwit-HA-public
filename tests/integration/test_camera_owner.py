@@ -15,7 +15,7 @@ from homeassistant.helpers import (
 import pytest
 from pytest_homeassistant_custom_component.common import async_capture_events
 from test_full_local import OTHER_UID, add_device, callbacks, settle, state
-from test_options_flow import LOCAL
+from test_options_flow import open_step, submit
 
 from custom_components.aiwit.const import DOMAIN
 from custom_components.aiwit.pairing import async_remove_camera
@@ -38,7 +38,7 @@ def cameras(hass, entry) -> set[str]:
 
 async def connect(hass, entry, *uids: str):
     """Let the vendor cloud report the cameras of the account."""
-    client = hass.data[DOMAIN][entry.entry_id]["client"]
+    client = entry.runtime_data.client
     client.known_devices.extend(uids)
     client.on_connected()
     await settle(hass)
@@ -94,7 +94,7 @@ async def test_camera_is_refused_before_it_is_registered_as_a_device(
 ) -> None:
     await setup(hass, local)
     await setup(hass, account)
-    hass.data[DOMAIN][account.entry_id]["client"].on_state(UID, {"state": 1})
+    account.runtime_data.client.on_state(UID, {"state": 1})
     await hass.async_block_till_done()
     assert cameras(hass, account) == set()
     assert callbacks()["can_pair"](UID) is False
@@ -156,18 +156,11 @@ async def test_owner_does_not_depend_on_the_load_order(
     assert cameras(hass, account) == {UID}
     assert issues(hass) == [(UID, account.title)]
 
-    flow = await hass.config_entries.options.async_init(local.entry_id)
-    flow = await hass.config_entries.options.async_configure(
-        flow["flow_id"], {"next_step_id": "full_local"}
-    )
-    await hass.config_entries.options.async_configure(
-        flow["flow_id"], {**LOCAL, "forget_camera": True}
-    )
-    await hass.async_block_till_done()
+    await submit(hass, await open_step(hass, local, "forget_camera"), {})
     assert local.state is ConfigEntryState.LOADED
     assert issues(hass) == []
     assert cameras(hass, account) == {UID}
-    assert state(hass, "sensor", "online") == "online"
+    assert state(hass, "binary_sensor", "online") == "on"
 
 
 async def test_remove_camera_leaves_the_other_entry_alone(
@@ -195,7 +188,7 @@ async def test_account_without_the_camera_is_reported(hass, account) -> None:
     account.add_to_hass(hass)
     add_device(hass, account)
     await hass.config_entries.async_setup(account.entry_id)
-    client = hass.data[DOMAIN][account.entry_id]["client"]
+    client = account.runtime_data.client
 
     client._listed_devices = {}
     client._handle_message({"cmd": "login", "err_no": 0, "devices": []})
@@ -206,7 +199,7 @@ async def test_account_without_the_camera_is_reported(hass, account) -> None:
     client.on_state(UID, {"state": 2})
     await settle(hass)
     assert missing(hass) == set()
-    assert state(hass, "sensor", "online") == "online"
+    assert state(hass, "binary_sensor", "online") == "on"
 
     client._listed_devices = {}
     client._handle_message({"cmd": "login", "err_no": 0, "devices": []})
@@ -221,7 +214,7 @@ async def test_locally_served_camera_may_be_missing_from_the_account(hass) -> No
     entry.add_to_hass(hass)
     add_device(hass, entry)
     await hass.config_entries.async_setup(entry.entry_id)
-    client = hass.data[DOMAIN][entry.entry_id]["client"]
+    client = entry.runtime_data.client
     client._listed_devices = {}
     client._handle_message({"cmd": "login", "err_no": 0, "devices": []})
     await settle(hass)

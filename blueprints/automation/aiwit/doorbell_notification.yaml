@@ -1,0 +1,270 @@
+blueprint:
+  name: Aiwit doorbell notification
+  description: >-
+    Notify phones with the Home Assistant app of a ring, and of motion if you like, with the
+    picture of the event and a button that opens the live view.
+  domain: automation
+  author: Aiwit / EKEN Doorbell
+  source_url: https://github.com/steph30j/Aiwit-HA/blob/main/blueprints/automation/aiwit/doorbell_notification.yaml
+  homeassistant:
+    min_version: 2025.4.0
+  input:
+    doorbell_event:
+      name: Doorbell
+      description: The Doorbell event entity of the camera.
+      selector:
+        entity:
+          filter:
+            - integration: aiwit
+              domain: event
+              device_class: doorbell
+    motion_event:
+      name: Motion (optional)
+      description: The Motion event entity of the camera. Leave it empty to be notified of rings only.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - integration: aiwit
+              domain: event
+              device_class: motion
+    image_entity:
+      name: Last event image
+      description: The Last event image entity of the camera.
+      selector:
+        entity:
+          filter:
+            - integration: aiwit
+              domain: image
+    camera_entity:
+      name: Live view
+      description: The camera that a tap on the notification opens.
+      selector:
+        entity:
+          filter:
+            - integration: aiwit
+              domain: camera
+    notify_devices:
+      name: Phones
+      description: Up to 10 devices with the Home Assistant app.
+      selector:
+        device:
+          multiple: true
+          filter:
+            - integration: mobile_app
+    texts:
+      name: Texts
+      icon: mdi:text
+      collapsed: true
+      input:
+        ring_title:
+          name: Title of a ring
+          default: Doorbell
+          selector:
+            text:
+        ring_message:
+          name: Message of a ring
+          default: Someone is at the door.
+          selector:
+            text:
+        motion_title:
+          name: Title of motion
+          default: Motion
+          selector:
+            text:
+        motion_message:
+          name: Message of motion
+          default: Motion at the door.
+          selector:
+            text:
+        button_title:
+          name: Title of the button
+          default: Live view
+          selector:
+            text:
+    behaviour:
+      name: Behaviour
+      icon: mdi:cog
+      collapsed: true
+      input:
+        picture_timeout:
+          name: Wait for the picture
+          description: >-
+            The picture usually takes 10 to 30 seconds. Without one in this time the
+            notification has no picture. 0 never sends a picture.
+          default: 35
+          selector:
+            number:
+              min: 0
+              max: 120
+              unit_of_measurement: s
+        notify_at_once:
+          name: Notify before the picture is there
+          description: >-
+            Notify at once without a picture, and replace the notification silently when the
+            picture arrives. Turned off, the notification comes only with the picture or after
+            the wait.
+          default: true
+          selector:
+            boolean:
+        critical:
+          name: Critical notification on iOS
+          description: >-
+            A ring makes a sound even if the iPhone is muted or in a focus mode. The iPhone may then
+            show a second, silent notification with the picture.
+          default: false
+          selector:
+            boolean:
+        cooldown:
+          name: Cooldown
+          description: >-
+            Ignore a ring this soon after the previous ring, and motion this soon after the last
+            notification. Motion never holds back a ring. 0 turns it off.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 3600
+              unit_of_measurement: s
+
+mode: parallel
+max: 10
+
+trigger_variables:
+  cooldown: !input cooldown
+
+triggers:
+  - trigger: state
+    id: ring
+    entity_id: !input doorbell_event
+    not_to: &no_event
+      - unavailable
+      - unknown
+  - trigger: state
+    id: motion
+    entity_id: !input motion_event
+    not_to: *no_event
+
+conditions:
+  # A restart restores the time of the last event, which is no new event.
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none
+         and as_timestamp(now()) - as_timestamp(trigger.to_state.state, 0) < 60 }}
+  - condition: template
+    value_template: >-
+      {% set last = trigger.from_state.state if trigger.id == 'ring'
+         else this.attributes.last_triggered %}
+      {{ as_timestamp(trigger.to_state.state) - as_timestamp(last, 0) >= cooldown | float(0) }}
+
+actions:
+  - variables:
+      notify_devices: !input notify_devices
+      image_entity: !input image_entity
+      camera_entity: !input camera_entity
+      picture_timeout: !input picture_timeout
+      notify_at_once: !input notify_at_once
+      critical: !input critical
+      ring_title: !input ring_title
+      ring_message: !input ring_message
+      motion_title: !input motion_title
+      motion_message: !input motion_message
+      button_title: !input button_title
+      is_ring: "{{ trigger.id == 'ring' }}"
+      event_at: "{{ as_timestamp(trigger.to_state.state) }}"
+      tag: "{{ trigger.entity_id }}-{{ event_at }}"
+      waits: "{{ picture_timeout | float(0) > 0 }}"
+      stages: "{{ ['text', 'picture'] if waits and notify_at_once else ['all'] }}"
+      more_info: "/?more-info-entity-id={{ camera_entity }}"
+      # What each phone gets, without the phones that Home Assistant does not know any more.
+      phones: >-
+        {% set known = namespace(phones=[]) %}
+        {% for id in notify_devices if device_attr(id, 'name') %}
+          {% set uri = more_info if device_attr(id, 'manufacturer') == 'Apple'
+             else 'entityId:' ~ camera_entity %}
+          {% set known.phones = known.phones
+             + [{'action': 'notify.mobile_app_' ~ device_attr(id, 'name') | slugify, 'uri': uri}] %}
+        {% endfor %}
+        {{ known.phones }}
+      jobs: >-
+        {% set all = namespace(jobs=[]) %}
+        {% for phone in phones %}
+          {% set ns = namespace(job=[]) %}
+          {% for stage in stages %}
+            {% set ns.job = ns.job + [{'stage': stage, 'phone': phone}] %}
+          {% endfor %}
+          {% set all.jobs = all.jobs + [ns.job] %}
+        {% endfor %}
+        {{ all.jobs }}
+  # A missing notify action ends its branch only, so every phone has a branch of its own. Branches
+  # share their variables, except for "repeat" and "wait".
+  - parallel:
+      - repeat:
+          for_each: "{{ jobs[0] if jobs | count > 0 else [] }}"
+          sequence: &notify_phone
+            - if: "{{ waits and repeat.item.stage != 'text' }}"
+              then:
+                # The picture can belong to an earlier event; its time tells.
+                - wait_template: >-
+                    {{ as_timestamp(state_attr(image_entity, 'event_time'), 0) >= event_at - 10 }}
+                  timeout: "{{ picture_timeout | float }}"
+                  continue_on_timeout: true
+            - if: >-
+                {{ repeat.item.stage != 'picture' or wait.completed }}
+              then:
+                - action: "{{ repeat.item.phone.action }}"
+                  continue_on_error: true
+                  data:
+                    title: "{{ ring_title if is_ring else motion_title }}"
+                    message: "{{ ring_message if is_ring else motion_message }}"
+                    data: >-
+                      {% set content = {
+                        'tag': tag,
+                        'url': more_info,
+                        'clickAction': more_info,
+                        'ttl': 0,
+                        'priority': 'high',
+                        'alert_once': true,
+                        'actions': [
+                          {'action': 'URI', 'title': button_title, 'uri': repeat.item.phone.uri}
+                        ],
+                      } %}
+                      {% set picture = {'image': '/api/image_proxy/' ~ image_entity}
+                         if waits and repeat.item.stage != 'text' and wait.completed else {} %}
+                      {% if repeat.item.stage == 'picture' %}
+                        {% set push = {'push': {'sound': 'none'}} %}
+                      {% elif critical and is_ring %}
+                        {% set push = {'push': {'sound':
+                           {'name': 'default', 'critical': 1, 'volume': 1.0}}} %}
+                      {% else %}
+                        {% set push = {} %}
+                      {% endif %}
+                      {{ dict(dict(content, **picture), **push) }}
+      - repeat:
+          for_each: "{{ jobs[1] if jobs | count > 1 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[2] if jobs | count > 2 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[3] if jobs | count > 3 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[4] if jobs | count > 4 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[5] if jobs | count > 5 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[6] if jobs | count > 6 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[7] if jobs | count > 7 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[8] if jobs | count > 8 else [] }}"
+          sequence: *notify_phone
+      - repeat:
+          for_each: "{{ jobs[9] if jobs | count > 9 else [] }}"
+          sequence: *notify_phone

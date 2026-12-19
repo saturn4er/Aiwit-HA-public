@@ -7,6 +7,7 @@ from local import dns
 from local.dns import DnsServer, is_local_client
 
 HOST = "api.example.test"
+STORAGE = "bucket.storage.test"
 ANSWER = "192.168.7.7"
 A, AAAA, HTTPS, TXT, ANY = 1, 28, 65, 16, 255
 
@@ -77,7 +78,7 @@ class Env:
         self.port, self.upstream_port = free_port(), free_port()
         self.upstream = Upstream(delay)
         self.server = DnsServer(
-            spoof_host=HOST,
+            hosts=(HOST, STORAGE),
             answer_ip=ANSWER,
             upstream="127.0.0.1",
             host="127.0.0.1",
@@ -134,7 +135,7 @@ class Env:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", [HOST, HOST.upper(), "aPi.ExAmple.tEst"])
+@pytest.mark.parametrize("name", [HOST, HOST.upper(), "aPi.ExAmple.tEst", STORAGE])
 async def test_spoofed_host_resolves_locally(name):
     async with Env() as env:
         asked = query(name)
@@ -307,7 +308,7 @@ async def test_idle_tcp_connection_is_closed(monkeypatch):
 async def test_start_raises_when_port_is_taken(kind):
     port = free_port()
     server = DnsServer(
-        spoof_host=HOST, answer_ip=ANSWER, upstream="127.0.0.1",
+        hosts=(HOST, STORAGE), answer_ip=ANSWER, upstream="127.0.0.1",
         host="127.0.0.1", port=port,
     )
     with socket.socket(socket.AF_INET, kind) as taken:

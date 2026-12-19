@@ -2,10 +2,8 @@ name: Hassfest validation
 
 on:
   push:
-    branches: [main]
+    branches: [full-local]
   pull_request:
-  schedule:
-    - cron: "0 5 * * *"
   workflow_dispatch:
 
 jobs:

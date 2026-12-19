@@ -1,4 +1,4 @@
-"""DNS server that resolves one host name to a local address and forwards the rest."""
+"""DNS server that resolves a few host names to a local address and forwards the rest."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import contextlib
 import ipaddress
 import logging
 import struct
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 _LOGGER = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ _RCODE_SERVFAIL = 2
 
 _ANSWER_TTL = 60
 _MAX_PENDING = 256
+_MAX_PENDING_PER_HOST = 64
 _MAX_TCP_CLIENTS = 64
 _MAX_TCP_PER_HOST = 8
 _TCP_IDLE_TIMEOUT = 10.0
@@ -156,7 +158,7 @@ class _UpstreamProtocol(asyncio.DatagramProtocol):
 
 
 class DnsServer:
-    """Answers `spoof_host` with `answer_ip` over UDP and TCP, forwards everything else.
+    """Answers `hosts` with `answer_ip` over UDP and TCP, forwards everything else.
 
     Only private, loopback and link-local clients are served.
     """
@@ -164,7 +166,7 @@ class DnsServer:
     def __init__(
         self,
         *,
-        spoof_host: str,
+        hosts: Iterable[str],
         answer_ip: str,
         upstream: str,
         host: str = "0.0.0.0",
@@ -172,7 +174,7 @@ class DnsServer:
         upstream_port: int = 53,
         timeout: float = 5.0,
     ) -> None:
-        self._spoof_host = spoof_host.rstrip(".").lower()
+        self._hosts = frozenset(host.rstrip(".").lower() for host in hosts)
         self._answer = struct.pack(
             "!3HIH", 0xC00C, _TYPE_A, _CLASS_IN, _ANSWER_TTL, 4
         ) + ipaddress.IPv4Address(answer_ip).packed
@@ -182,7 +184,7 @@ class DnsServer:
         self._timeout = timeout
         self._udp: _ListenProtocol | None = None
         self._tcp: asyncio.Server | None = None
-        self._tasks: set[asyncio.Task] = set()
+        self._tasks: dict[asyncio.Task, str] = {}
         self._tcp_clients: dict[asyncio.Task, str] = {}
 
     async def start(self) -> None:
@@ -224,7 +226,8 @@ class DnsServer:
         if local is not None:
             transport.sendto(local, addr)
             return
-        if len(self._tasks) >= _MAX_PENDING:
+        hosts = list(self._tasks.values())
+        if len(hosts) >= _MAX_PENDING or hosts.count(addr[0]) >= _MAX_PENDING_PER_HOST:
             transport.sendto(
                 _reply(data, _parse_question(data), _RCODE_SERVFAIL), addr
             )
@@ -232,8 +235,8 @@ class DnsServer:
         task = asyncio.get_running_loop().create_task(
             self._relay_datagram(transport, data, addr)
         )
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._tasks[task] = addr[0]
+        task.add_done_callback(self._tasks.pop)
 
     async def _relay_datagram(
         self, transport: asyncio.DatagramTransport, query: bytes, addr: tuple
@@ -278,11 +281,11 @@ class DnsServer:
             writer.close()
 
     def _answer_locally(self, query: bytes) -> bytes | None:
-        """Build the reply for the spoofed host, or None for any other query."""
+        """Build the reply for a name of `hosts`, or None for any other query."""
         if struct.unpack_from("!H", query, 2)[0] & _MASK_OPCODE:
             return None
         question = _parse_question(query)
-        if question is None or question.name != self._spoof_host:
+        if question is None or question.name not in self._hosts:
             return None
         is_address = question.qtype == _TYPE_A and question.qclass in (
             _CLASS_IN,

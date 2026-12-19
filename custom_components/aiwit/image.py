@@ -1,83 +1,58 @@
-"""Image entity — latest event thumbnail (best-effort, via oss_get_files_v8)."""
+"""Image entity: the picture of the latest ring or motion that has one.
+
+In the cloud mode it is the thumbnail of the clip. In the full-local mode it is a picture
+that the camera sent to Home Assistant, and the state is the time of the event.
+"""
 
 from __future__ import annotations
 
-from homeassistant.components.image import ImageEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from datetime import datetime
+from typing import Any
 
-from .const import DOMAIN
-from .coordinator import AiwitCoordinator
+from homeassistant.components.image import ImageEntity
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .coordinator import AiwitConfigEntry, AiwitCoordinator
+from .entity import AiwitEntity, async_add_per_camera
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: AiwitCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    known: set[str] = set()
-
-    @callback
-    def _add_for_devices() -> None:
-        new = []
-        for udid in coordinator.devices:
-            if udid in known:
-                continue
-            known.add(udid)
-            new.append(AiwitLastEventImage(hass, coordinator, entry, udid))
-        if new:
-            async_add_entities(new)
-
-    entry.async_on_unload(coordinator.async_add_listener(_add_for_devices))
-    _add_for_devices()
+    coordinator = entry.runtime_data.coordinator
+    async_add_per_camera(
+        entry,
+        async_add_entities,
+        lambda udid: [AiwitLastEventImage(hass, coordinator, udid)],
+    )
 
 
-class AiwitLastEventImage(CoordinatorEntity[AiwitCoordinator], ImageEntity):
-    """
-    Dernière vignette connue (déclenchée par un event ring/PIR, avec un
-    délai pour laisser le temps à l'upload cloud -- cf. coordinator.py).
-
-    ⚠️ Best-effort : la récupération suppose un accès direct au bucket OSS
-    sans signature. Si le bucket s'avère privé, cette entité restera vide
-    (pas d'exception, juste pas d'image) -- cf. logs en debug pour
-    confirmer. Aucun flux vidéo live pour l'instant (protocole P2P chiffré
-    nativement, cf. discussion reverse engineering).
-    """
-
-    _attr_has_entity_name = True
-    _attr_name = "Last event image"
+class AiwitLastEventImage(AiwitEntity, ImageEntity):
+    """The latest picture of an event; a restart keeps it."""
 
     def __init__(
-        self,
-        hass: HomeAssistant,
-        coordinator: AiwitCoordinator,
-        entry: ConfigEntry,
-        udid: str,
+        self, hass: HomeAssistant, coordinator: AiwitCoordinator, udid: str
     ) -> None:
-        super().__init__(coordinator)
+        super().__init__(coordinator, udid, "last_event_image")
         ImageEntity.__init__(self, hass)
-        self._udid = udid
-        self._attr_unique_id = f"{udid}_last_event_image"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
 
     @property
-    def _dev(self):
-        return self.coordinator.devices.get(self._udid)
+    def image_last_updated(self) -> datetime | None:
+        return self._dev.image_updated
 
     @property
-    def image_last_updated(self):
+    def extra_state_attributes(self) -> dict[str, Any] | None:
         dev = self._dev
-        return dev.image_updated if dev else None
+        if dev.image_event is None:
+            return None
+        return {
+            "event_type": dev.image_event,
+            "event_time": dev.image_event_time,
+            "picture_taken": dev.image_taken,
+        }
 
     async def async_image(self) -> bytes | None:
-        dev = self._dev
-        return dev.image_bytes if dev else None
+        return self._dev.image_bytes

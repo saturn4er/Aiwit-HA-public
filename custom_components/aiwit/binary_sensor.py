@@ -1,123 +1,100 @@
-"""Binary sensors: doorbell ring + PIR motion."""
+"""Binary sensors: ring, motion, charging and the connection of the camera."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
+    BinarySensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, SENSOR_CHARGING, SENSOR_MOTION, SENSOR_RING
-from .coordinator import AiwitCoordinator, DeviceData
+from .coordinator import AiwitConfigEntry, AiwitCoordinator, DeviceData
+from .entity import AiwitEntity, async_add_per_camera
+
+
+@dataclass(frozen=True, kw_only=True)
+class AiwitBinarySensorDescription(BinarySensorEntityDescription):
+    """A binary sensor and where its value comes from."""
+
+    value: Callable[[DeviceData], bool | None]
+
+
+BINARY_SENSORS = (
+    AiwitBinarySensorDescription(key="ring", value=lambda dev: dev.ring),
+    AiwitBinarySensorDescription(
+        key="motion",
+        device_class=BinarySensorDeviceClass.MOTION,
+        value=lambda dev: dev.motion,
+    ),
+    AiwitBinarySensorDescription(
+        key="charging",
+        device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
+        value=lambda dev: dev.charging,
+    ),
+)
+CONNECTION = AiwitBinarySensorDescription(
+    key="online",
+    translation_key="connection",
+    device_class=BinarySensorDeviceClass.CONNECTIVITY,
+    entity_category=EntityCategory.DIAGNOSTIC,
+    value=lambda dev: dev.online,
+)
+# Without the cloud the camera is connected only while it is awake.
+AWAKE = AiwitBinarySensorDescription(
+    key="online",
+    translation_key="awake",
+    entity_category=EntityCategory.DIAGNOSTIC,
+    value=lambda dev: dev.online,
+)
+REACHABLE = AiwitBinarySensorDescription(
+    key="reachable",
+    translation_key="connection",
+    device_class=BinarySensorDeviceClass.CONNECTIVITY,
+    entity_category=EntityCategory.DIAGNOSTIC,
+    value=lambda dev: dev.reachable,
+)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: AiwitCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator = entry.runtime_data.coordinator
 
-    # Entities may appear before first device list; create when devices known
-    known: set[str] = set()
+    def _create(udid: str) -> list[AiwitBinarySensor]:
+        is_local = udid == coordinator.local_udid
+        connection = (AWAKE, REACHABLE) if is_local else (CONNECTION,)
+        return [
+            AiwitBinarySensor(coordinator, udid, description)
+            for description in (*BINARY_SENSORS, *connection)
+        ]
 
-    @callback
-    def _add_for_devices() -> None:
-        new = []
-        for udid, dev in coordinator.devices.items():
-            if udid in known:
-                continue
-            known.add(udid)
-            new.append(AiwitRingSensor(coordinator, entry, udid))
-            new.append(AiwitMotionSensor(coordinator, entry, udid))
-            new.append(AiwitChargingSensor(coordinator, entry, udid))
-        if new:
-            async_add_entities(new)
-
-    entry.async_on_unload(coordinator.async_add_listener(_add_for_devices))
-    _add_for_devices()
+    async_add_per_camera(entry, async_add_entities, _create)
 
 
-class AiwitBaseBinary(CoordinatorEntity[AiwitCoordinator], BinarySensorEntity):
-    """Base binary sensor for one device."""
+class AiwitBinarySensor(AiwitEntity, BinarySensorEntity):
+    """A state of the camera."""
 
-    _attr_has_entity_name = True
+    entity_description: AiwitBinarySensorDescription
 
     def __init__(
         self,
         coordinator: AiwitCoordinator,
-        entry: ConfigEntry,
         udid: str,
-        key: str,
+        description: AiwitBinarySensorDescription,
     ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
-        self._key = key
-        self._attr_unique_id = f"{udid}_{key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
+        super().__init__(
+            coordinator, udid, description.key, description.translation_key
         )
+        self.entity_description = description
 
     @property
-    def _dev(self) -> DeviceData | None:
-        return self.coordinator.devices.get(self._udid)
-
-
-class AiwitRingSensor(AiwitBaseBinary):
-    """Doorbell button pressed."""
-
-    _attr_name = "Ring"
-    _attr_device_class = BinarySensorDeviceClass.SOUND
-    _attr_icon = "mdi:doorbell"
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, SENSOR_RING)
-
-    @property
-    def is_on(self) -> bool:
-        dev = self._dev
-        return bool(dev and dev.ring)
-
-
-class AiwitMotionSensor(AiwitBaseBinary):
-    """PIR motion."""
-
-    _attr_name = "Motion"
-    _attr_device_class = BinarySensorDeviceClass.MOTION
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, SENSOR_MOTION)
-
-    @property
-    def is_on(self) -> bool:
-        dev = self._dev
-        return bool(dev and dev.motion)
-
-
-class AiwitChargingSensor(AiwitBaseBinary):
-    """Batterie en charge (câble USB branché)."""
-
-    _attr_name = "Charging"
-    _attr_device_class = BinarySensorDeviceClass.BATTERY_CHARGING
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, SENSOR_CHARGING)
-
-    @property
-    def is_on(self) -> bool:
-        dev = self._dev
-        return bool(dev and dev.charging)
+    def is_on(self) -> bool | None:
+        return self.entity_description.value(self._dev)

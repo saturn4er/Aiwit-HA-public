@@ -4,9 +4,98 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Breaking changes
+- *PIR sensitivity* (select) and the old *Motion detection* switch of the cloud mode are replaced by
+  *Motion reaction delay* and a new *Motion detection* switch. Change them in your automations.
+- The sensors *PIR level* and *Ring volume* are gone, and the update removes them from Home Assistant.
+  Use *Motion detection*, *Motion reaction delay* and the *Ring volume* slider. Their attributes
+  `confirmed_level`, `reported_level` and `reported_volume` have the values of the camera.
+
 ### Added
+- *Motion detection* (on/off) and *Motion reaction delay* (1 to 25) in both modes. In full-local mode
+  the camera gets its own level at every wake, not always the fastest one.
+- *SD card size* and *SD card free*.
+- *Format SD card*, a button that [erases the card](README.md#format-the-sd-card) in both modes. Disabled
+  by default.
+- *MCU version*, disabled by default.
+- The device page shows the serial number of the app if the entry has an Aiwit account.
+- An automation [blueprint](README.md#doorbell-notification-blueprint) for notifications of rings and
+  motion with the picture and a live view button.
+- Cloud: the live view has sound, taken from the audio port of the vendor's relay. The log says so if the
+  vendor's cloud asks for KCP on the relay, which is not supported.
+- Full-local: the live view has sound, with silence where the camera pauses it. A camera with an unsupported audio format is named in the log.
+- Full-local: a *Connection* sensor that turns off when the camera has sent nothing for 3 minutes, for
+  example with an empty battery. The repair message for a missing camera also comes while Home
+  Assistant runs.
+- *The camera reaches the storage host* in the advanced settings, for a Home Assistant that uses another
+  DNS server than the camera.
+
+### Changed
+- An account whose cameras all belong to other entries is not added: the setup names the entry whose
+  mode you can change instead.
+- Home Assistant 2025.4 or later is required.
+- With DNS records on the router the camera uploads pictures only once the storage host leads to Home
+  Assistant. The built-in DNS server answers the storage host also with the pictures turned off, and
+  what the camera still uploads is dropped.
+- The default picture folder keeps the last 100 cloud thumbnails of each camera. Older ones are
+  deleted; a folder of your own keeps them all.
+- Full-local: a change of the motion detection, its delay or the ring volume
+  [wakes a sleeping camera](README.md#changes-while-the-camera-sleeps) for a moment, without video. It is
+  shown at once, with the attribute `pending` until the camera confirms it. If the camera does not wake
+  up, the change waits for the next session and a notification says so.
+- *Human detection* is disabled by default in new installations, and shows what the camera reports.
+- *Charging* is unknown until the camera has reported it. Ring volume, SSID and motion level survive a
+  restart.
+- Notifications, errors of the archive action and its description are translated.
+
+### Fixed
+- The MAC address of the camera is stored without a device registry call that Home Assistant 2027.9 drops.
+- Cloud: the setup, a change of the account and a reload keep the session of the last login. A second
+  login right after the first could leave the account without cameras.
+- Cloud: the camera list is read again after every new login, and every 2 minutes until it is known.
+- Cloud: when another client takes over the account, Home Assistant connects again after 2 minutes
+  and shows its cameras as disconnected until then.
+- Cloud: a session that ends while its relay is being opened sends no more pings, and a relay with an
+  invalid port ends the session.
+- A camera that the account already has gets its live view as soon as it is paired.
+- A late camera gets 60 s to answer the wake for a picture.
+- The picture of a ring that arrives during the next motion does not end that session.
+- The repair messages for the storage host and for a crash go away as described.
+- The last picture after a restart is the newest one, also after a change of the mode.
+- The picture folder is checked before it is stored.
+- The address of a Docker container is not suggested as the address of Home Assistant.
+- Ports that Home Assistant may not open are told apart from ports in use.
+- Diagnostics work for an entry that cannot start.
+
+## [0.8.0]
+
+### Breaking changes
+- The options of *PIR sensitivity* and *Humanoid detection* are `low`, `standard` and `high`
+  instead of `Faible`, `Standard` and `Haut`, and are shown in your language. Change them in your
+  automations and scripts. The `label` attributes of the two level sensors use the same names.
+- Pictures are kept in the private folder `<config>/aiwit` unless you have chosen a folder. The
+  files of the public folder `<config>/www/aiwit` are moved there, and `image_url` of
+  `aiwit_thumbnail_ready` is set only for a folder below `<config>/www`. To keep the old
+  behaviour set the picture folder to `/config/www/aiwit`. To send `image_path` with an action
+  add `/config/aiwit` to `allowlist_external_dirs`.
+- The *Connection* sensor (`online` / `offline`) is a binary sensor; in full-local mode it is
+  called *Awake*.
+- The `charging` attribute of the battery sensor is gone: use the *Charging* binary sensor.
+- The *Ring* binary sensor has no device class.
+- The selects, switches and buttons of the cloud are removed from an entry in full-local mode.
+- The *Ring volume* sensor and *Test image fetch* are disabled by default in new installations.
+
+### Added
+- Full-local: *Last event image* with a picture of each ring and of motion, also shown as the
+  camera's still image. The camera uploads the snapshot over HTTP on the event (received on
+  port 80; `britain.oss-eu-west-1.aliyuncs.com` must lead to Home Assistant, the built-in DNS
+  server answers it). The last 20 pictures are kept. When no
+  upload arrives a short extra wake after the event provides the frame instead (for motion at
+  most every 5 min).
+- Full-local: the camera gets the server configuration that ran without a crash on a real
+  camera (encryption flags, IPv6 fields, a silent stun server on 17052/udp).
 - **Ring volume control**: a `number` slider in both modes that shows only what the camera
-  confirmed. The ring volume sensor stays.
+  confirmed.
 - **Live view through the vendor cloud**: entries with an Aiwit account have a `camera` entity
   too. Home Assistant watches through the vendor's relay, wakes the camera only for a viewer
   and applies the same 30 s release and watch limit as the full-local mode. No router change.
@@ -21,20 +110,38 @@ All notable changes to this project are documented here.
   from the camera. Opening the live view wakes the camera, which goes back to sleep after
   30 s without a viewer. A *watch limit* (10 minutes by default) sends it to sleep even if a
   view stays open; every ring or motion starts it anew. Entries with an account select the
-  mode in *Configure* → *Mode*. See the README for the setup and the limitations.
+  mode in *Configure*. See the README for the setup and the limitations.
 - The first camera that registers in full-local mode is paired, every other one is refused.
   *Forget the paired camera* in the options opens the pairing again, also for the only camera
   of an account.
 - A camera belongs to one Aiwit entry. Another entry that meets it does not serve it and
   reports it as a repair issue.
-- The built-in DNS server is optional: one static DNS record on the router does the same.
-- The media key (`pk`) needed by this mode is entered by hand or, with an account, read from
-  the newest cloud clip.
+- The built-in DNS server is optional: two static DNS records on the router do the same.
+- Port 80 is optional too: if it is taken the rest works. A reverse proxy can forward the uploads.
+- No media key is asked for: it is derived from the UID of the camera.
+- Event entities *Doorbell* and *Motion*.
+- Diagnostics without private data, and repair messages for a camera that does not come, a taken
+  port 53 or 80, a storage host that leads elsewhere, and a crash of the camera.
+- The last picture, battery level, Wi-Fi signal and firmware version survive a restart.
+- The device page shows the model, the firmware, the serial number and the MAC address.
 
 ### Changed
-- Home Assistant 2024.12 or later is required.
+- The options start with a menu of the two modes. Rarely needed settings are in a section of
+  their own, the ports are checked before they are stored, and *Forget the paired camera* has its
+  own step. The device of a camera that the account does not have can be deleted.
+- A paired camera is not woken when Home Assistant starts. An awake one is sent to sleep when
+  Home Assistant stops or reloads the integration.
+- Names of entities are translated.
+
+### Security
+- The servers of the full-local mode limit the connections of each host and check the format of
+  the camera UID and of uploaded pictures. An exposed RTSP stream serves local addresses only.
+- No session id, UID or address of the cloud is written to the log.
 
 ### Fixed
+- A wrong password is reported as such. Home Assistant asks for the password again when the cloud
+  refuses the login.
+- A change that the cloud refuses shows an error.
 - Cameras shared with the Aiwit account are found: the camera list comes from the cloud's REST API
   as well, and is read again every 10 minutes.
 - Home Assistant no longer ends its own cloud session: work of an unloaded entry is cancelled, a

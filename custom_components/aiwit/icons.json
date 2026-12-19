@@ -1,0 +1,38 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "ring": { "default": "mdi:doorbell" },
+      "awake": { "default": "mdi:sleep", "state": { "on": "mdi:eye" } }
+    },
+    "button": {
+      "refresh": { "default": "mdi:refresh" },
+      "test_image": { "default": "mdi:image-search" },
+      "format_sd_card": { "default": "mdi:micro-sd" }
+    },
+    "number": {
+      "ring_volume_setting": { "default": "mdi:volume-high" },
+      "motion_delay": { "default": "mdi:timer-outline" }
+    },
+    "select": {
+      "humanoid_detection": { "default": "mdi:human-greeting-variant" }
+    },
+    "sensor": {
+      "ssid": { "default": "mdi:wifi" },
+      "nn_sens_level": { "default": "mdi:human-greeting-variant" },
+      "firmware": { "default": "mdi:chip" },
+      "mcu_version": { "default": "mdi:chip" },
+      "sd_size": { "default": "mdi:micro-sd" },
+      "sd_free": { "default": "mdi:micro-sd" }
+    },
+    "switch": {
+      "motion_detection": {
+        "default": "mdi:motion-sensor",
+        "state": { "off": "mdi:motion-sensor-off" }
+      },
+      "human_detection": { "default": "mdi:account-eye" }
+    }
+  },
+  "services": {
+    "archive_event_clip": { "service": "mdi:archive-arrow-down" }
+  }
+}

@@ -4,9 +4,10 @@
 The emulator resolves the control host of the camera through the DNS server under test,
 asks that host for `device_check` and takes every other address and port from the answers.
 It then sleeps, sending UDP keepalives, until it gets a wake datagram or its button is
-pressed. Awake, it registers on the command port and streams H.264 over KCP. It keeps the
-addresses it has stored until it is restarted; a button press only reports itself to the
-control host.
+pressed. Awake, it registers on the command port. Only after a wake
+datagram or a restart it streams H.264 over KCP; in a session opened by its button or by
+motion it sends no media and reports to the control host at the end. It keeps the
+addresses it has stored until it is restarted.
 
     python3 tools/fake_camera.py --dns 192.0.2.10 --video clock.h264
 
@@ -18,6 +19,7 @@ The control port drives it while it runs:
     curl localhost:8099/status    state and counters as JSON
 
 Without `--video`, ffmpeg generates a test picture with a running counter of seconds.
+Without `--audio` the sound is silence.
 Needs Python 3.11+ and the `cryptography` package.
 """
 
@@ -43,7 +45,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 LOG = logging.getLogger("fake_camera")
 
 ANNOUNCE, REGISTER, SLEEP, STATUS = 131001, 131073, 131081, 131087
-PROPERTY = 131092
+PROPERTY, FORMAT = 131092, 131097
 KEEPALIVE, SESSION, VIEWER, SLEEP_REPORT, WAKE = 131088, 131090, 131093, 131100, 132000
 
 KCP = struct.Struct("<IBBHIIII")  # conv, cmd, frg, wnd, ts, sn, una, len
@@ -59,9 +61,12 @@ MEDIA_CLOCK_START = 6236
 MAX_PAYLOAD = 1392
 VIDEO_MARK, AUDIO_MARK = 0xE0, 0xE1
 AUDIO_INTERVAL = 0.128
+SILENCE = bytes.fromhex("fff16c40017ffc01182007")  # AAC-LC, 8 kHz, mono, ADTS
 
 STUN_MAGIC = b"\x80\x62\x00\x00"
 NAL_IDR, NAL_SPS, NAL_PPS = 5, 7, 8
+
+VISITS = ("RING", "PIR")
 
 CONNECT_TIMEOUT = 5.0
 REPLY_TIMEOUT = 10.0
@@ -82,6 +87,8 @@ class Settings:
     wake_delay: float = 3.0
     battery: int = 87
     rssi: int = -58
+    format_seconds: float = 19.0
+    format_error: int = 0
     stale_cmd: tuple[str, int] | None = None
     seed: int | None = None
 
@@ -131,6 +138,18 @@ def read_frames(data: bytes) -> list[Frame]:
     if not frames or len(frames[0].nals) < 3:
         raise ValueError("the video must contain SPS, PPS and an IDR picture")
     return frames
+
+
+def read_sounds(data: bytes) -> list[bytes]:
+    """Split an ADTS stream into frames."""
+    sounds = []
+    while data:
+        size = int.from_bytes(data[3:6], "big") >> 5 & 0x1FFF
+        if data[:4] != SILENCE[:4] or not 7 < size <= len(data):
+            raise ValueError("the audio must be ADTS with AAC-LC, 8 kHz, mono")
+        sounds.append(data[:size])
+        data = data[size:]
+    return sounds
 
 
 def generate_video(path: Path, fps: float, seconds: int = 300) -> None:
@@ -360,11 +379,19 @@ async def http_get(address: tuple[str, int], host: str, path: str) -> dict:
 class FakeCamera:
     """One doorbell that alternates between sleep and sessions."""
 
-    def __init__(self, settings: Settings, frames: list[Frame]) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        frames: list[Frame],
+        sounds: list[bytes] | None = None,
+    ) -> None:
         self.ring_volume = 56
+        self.motion_level = 1
+        self.sd_free = 6658
         self.settings = settings
         self.stats = Stats()
         self._frames = frames
+        self._sounds = sounds or [SILENCE]
         self._rng = random.Random(settings.seed)
         self._trigger: asyncio.Queue[str] = asyncio.Queue()
         self._udp: tuple[str, int] = ("", 0)
@@ -468,8 +495,8 @@ class FakeCamera:
                 ):
                     return
 
-    async def _report_button(self) -> None:
-        """Tell the control host about a press of the button."""
+    async def report_visit(self) -> None:
+        """Tell the control host about a ring or motion that nobody answered."""
         settings = self.settings
         try:
             ip = await resolve(settings.host, (settings.dns, settings.dns_port))
@@ -480,14 +507,12 @@ class FakeCamera:
             )
             self.stats.missed_accepts += 1
         except (OSError, TimeoutError, ValueError) as err:
-            LOG.warning("button press not reported: %r", err)
+            LOG.warning("visit not reported: %r", err)
 
     async def _session(self, wakeup_type: str) -> None:
         await asyncio.sleep(self.settings.wake_delay)
         if wakeup_type == "OTHER":
             await self._fetch_config()
-        elif wakeup_type == "RING":
-            await self._report_button()
         address = self._cmd
         sock = await Datagrams.open(self._udp)
         sock.send(dumps({"what": ANNOUNCE, "uid": self.settings.uid, "sn": 0}))
@@ -559,11 +584,14 @@ class FakeCamera:
     async def _send_audio(self, sender: KcpSender, pk: str) -> None:
         encoder = RecordEncoder(pk, AUDIO_MARK)
         timestamp = MEDIA_CLOCK_START
+        started = time.monotonic()
+        count = 0
         while True:
             if sender.backlog < MAX_BACKLOG:
-                sender.push(encoder.encode(timestamp, self._rng.randbytes(180)))
+                sender.push(encoder.encode(timestamp, self._sounds[count % len(self._sounds)]))
             timestamp += round(AUDIO_INTERVAL * 1000)
-            await asyncio.sleep(AUDIO_INTERVAL)
+            count += 1
+            await asyncio.sleep(max(0, started + count * AUDIO_INTERVAL - time.monotonic()))
 
     async def _speak(self, address: tuple[str, int]) -> None:
         sock = await Datagrams.open(address)
@@ -638,9 +666,21 @@ class _Session:
                 pass
         return message
 
+    @property
+    def _reported_motion_level(self) -> int:
+        level = self._camera.motion_level
+        return level and max(level, 3)
+
+    def _apply(self, properties: list[dict]) -> None:
+        for item in properties:
+            if item["category"] == "ring_volume":
+                self._camera.ring_volume = item["value"]
+            elif item["category"] == "PIR":
+                self._camera.motion_level = item["value"] >> 8
+
     def _properties(self) -> dict:
         return {
-            "PIR": 2,
+            "PIR": self._reported_motion_level,
             "ring_volume": self._camera.ring_volume,
             "firmware_ver": "3.5.5",
             "mcu_ver": "1.6.8",
@@ -667,6 +707,7 @@ class _Session:
             }
         )
         session = await self._expect(SESSION)
+        self._apply(session["properties"])
         self._send({"what": SESSION, "uid": uid, "err_no": 0, "ret": 0})
         await self._expect(VIEWER)
         self._send(
@@ -674,36 +715,61 @@ class _Session:
         )
         self._camera.stats.sessions += 1
         self._camera._set_state("streaming")
-        stream = asyncio.create_task(self._camera.stream(session))
         commands = asyncio.create_task(self._serve_commands())
+        tasks = {commands}
+        if wakeup_type not in VISITS and session["video_port"]:
+            tasks.add(asyncio.create_task(self._camera.stream(session)))
         try:
-            await asyncio.wait((stream, commands), return_when=asyncio.FIRST_COMPLETED)
-            if stream.done():
-                stream.result()
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
         finally:
-            stream.cancel()
-            commands.cancel()
-            await asyncio.gather(stream, commands, return_exceptions=True)
-        commands.result()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if wakeup_type in VISITS:
+            await self._camera.report_visit()
         self._camera._set_state("falling asleep")
         self._send(
             {
                 "what": SLEEP_REPORT,
                 "uid": uid,
-                "content": {"properties": self._properties(), "unread_event": 0},
+                "content": {
+                    "properties": {
+                        **self._properties(),
+                        "sd_size": 7385,
+                        "sd_free_size": self._camera.sd_free,
+                    },
+                    "unread_event": int(wakeup_type in VISITS),
+                },
             }
         )
         ack = await self._expect(SLEEP_REPORT)
         LOG.info("sleep report acknowledged: %s", ack)
 
+    async def _format(self) -> None:
+        await asyncio.sleep(self._settings.format_seconds)
+        error = self._settings.format_error
+        if not error:
+            self._camera.sd_free = 7385
+        self._send(
+            {
+                "what": FORMAT,
+                "info": {"tf_volume": 7385, "tf_free_space": self._camera.sd_free},
+                "uid": self._settings.uid,
+                "err_no": error,
+                "ret": error,
+            }
+        )
+
     async def _serve_commands(self) -> None:
         """Answer status requests until the server sends the camera to sleep."""
         while (message := await self._receive())["what"] != SLEEP:
             if message["what"] == PROPERTY:
-                for item in message["properties"]:
-                    if item["category"] == "ring_volume":
-                        self._camera.ring_volume = item["value"]
+                self._apply(message["properties"])
                 self._send({**message, "ret": 0})
+            elif message["what"] == FORMAT:
+                await self._format()
             elif message["what"] == STATUS:
                 self._send(
                     {
@@ -771,6 +837,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--uid", default=defaults.uid)
     parser.add_argument("--mac", default=defaults.mac)
     parser.add_argument("--video", type=Path, help="Annex-B H.264, one slice per picture")
+    parser.add_argument("--audio", type=Path, help="ADTS file, AAC-LC, 8 kHz, mono")
     parser.add_argument("--fps", type=float, default=defaults.fps)
     parser.add_argument(
         "--loss", type=float, default=defaults.loss, help="share of lost datagrams"
@@ -781,6 +848,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--battery", type=int, default=defaults.battery)
     parser.add_argument("--rssi", type=int, default=defaults.rssi)
+    parser.add_argument("--format-seconds", type=float, default=defaults.format_seconds)
+    parser.add_argument(
+        "--format-error", type=int, default=0, help="err_no of the answer to a format"
+    )
     parser.add_argument(
         "--stale-cmd",
         type=parse_address,
@@ -804,7 +875,8 @@ async def amain(args: argparse.Namespace) -> None:
     settings = Settings(
         **{name: getattr(args, name) for name in Settings.__dataclass_fields__}
     )
-    camera = FakeCamera(settings, read_frames(video.read_bytes()))
+    sounds = read_sounds(args.audio.read_bytes()) if args.audio else None
+    camera = FakeCamera(settings, read_frames(video.read_bytes()), sounds)
     async with await serve_control(camera, args.control_host, args.control_port):
         await camera.run()
 

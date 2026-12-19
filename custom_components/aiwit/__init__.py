@@ -23,7 +23,11 @@ from homeassistant.exceptions import (
     ConfigEntryNotReady,
     HomeAssistantError,
 )
-from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+)
 
 from .client import AiwitClient
 from .clip_archive import (
@@ -32,28 +36,35 @@ from .clip_archive import (
     _find_event_clip,
 )
 from .const import (
+    CAMERA_HOST,
     CONF_ADVERTISE_IP,
-    CONF_CAMERA_HOST,
     CONF_DNS_SERVER,
+    CONF_EVENT_PICTURES,
     CONF_LOCAL_UDID,
     CONF_LOGIN_SIGN_KEY,
     CONF_MAX_WATCH_MINUTES,
     CONF_MODE,
-    CONF_PK,
+    CONF_MOTION_PICTURE_INTERVAL,
+    CONF_PROXY_PORT_80,
     CONF_RTSP_LAN,
     CONF_RTSP_PORT,
     CONF_SOCKET_KEY,
+    CONF_STORAGE_CONFIRMED,
     CONF_THUMBNAIL_PATH,
     CONF_UDID,
     CONF_UPSTREAM_DNS,
     DEFAULT_MAX_WATCH_MINUTES,
+    DEFAULT_MOTION_PICTURE_INTERVAL,
     DOMAIN,
     MODE_FULL_LOCAL,
 )
-from .coordinator import AiwitCoordinator
+from .coordinator import AiwitConfigEntry, AiwitCoordinator, AiwitData
 from .local.control import ServerConfig
 from .local.manager import LocalServer
-from .pairing import async_clear_issues, async_may_serve, expected_camera
+from .pairing import async_clear_issues, async_may_serve, expected_camera, loaded_data
+from .picture_store import move_public_pictures
+from .sessions import async_keep_session, async_take_session
+from .texts import async_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,14 +75,24 @@ LOCAL_PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.CAMERA,
     Platform.NUMBER,
-]
-CLOUD_PLATFORMS: list[Platform] = [
-    Platform.BUTTON,
-    Platform.SELECT,
-    Platform.SWITCH,
     Platform.IMAGE,
+    Platform.EVENT,
+    Platform.SWITCH,
+    Platform.BUTTON,
 ]
+CLOUD_PLATFORMS: list[Platform] = [Platform.SELECT]
 PLATFORMS: list[Platform] = [*LOCAL_PLATFORMS, *CLOUD_PLATFORMS]
+
+# Endings of the unique ids of entities that a mode does not have.
+_NOT_LOCAL = ("_human_detection", "_refresh", "_test_image")
+_NOT_CLOUD = ("_reachable",)
+_REPLACED = ("_pir_sensitivity", "_motion_enable", "_pir_level", "_ring_volume")
+
+# Settings of the camera's own picture upload, kept by entries of minor version 1.
+_UPLOAD_DATA = ("upload_check",)
+_UPLOAD_OPTIONS = ("upload_host", "snapshot_server")
+# Full-local settings of minor version 2 that the integration knows itself.
+_FIXED_OPTIONS = ("pk", "camera_host")
 
 SERVICE_ARCHIVE = "archive_event_clip"
 
@@ -92,13 +113,16 @@ ARCHIVE_SCHEMA = vol.Schema(
 
 
 def _find_client(hass: HomeAssistant, device_udid: str | None) -> tuple[AiwitClient, str]:
-    entries = hass.data.get(DOMAIN, {})
+    entries = [
+        data for entry in hass.config_entries.async_entries(DOMAIN)
+        if (data := loaded_data(entry))
+    ]
     matches: list[tuple[AiwitClient, str]] = []
     local_udids: list[str | None] = []
-    for data in entries.values():
-        client: AiwitClient | None = data["client"]
+    for data in entries:
+        client = data.client
         if client is None:
-            local_udids.append(data["coordinator"].local_udid)
+            local_udids.append(data.coordinator.local_udid)
             continue
         for known_udid in client.known_devices:
             if device_udid is None or known_udid == device_udid:
@@ -107,17 +131,17 @@ def _find_client(hass: HomeAssistant, device_udid: str | None) -> tuple[AiwitCli
     only_local = len(local_udids) == len(entries) > 0
     if not matches and (only_local or (device_udid and device_udid in local_udids)):
         raise HomeAssistantError(
-            "Clips cannot be archived: the camera is in full-local mode without an "
-            "Aiwit account and has no cloud clips"
+            translation_domain=DOMAIN, translation_key="archive_without_account"
         )
     if device_udid:
         if not matches:
-            raise HomeAssistantError(f"Aiwit device {device_udid} is not known")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="archive_unknown_device"
+            )
         return matches[0]
     if len(matches) != 1:
         raise HomeAssistantError(
-            "device_udid is required when the configured Aiwit accounts expose "
-            "zero or more than one device"
+            translation_domain=DOMAIN, translation_key="archive_device_required"
         )
     return matches[0]
 
@@ -146,7 +170,9 @@ async def _wait_for_mount(
             )
             await asyncio.sleep(retry_delay)
     raise HomeAssistantError(
-        f"Aiwit: mount path {path} not available after {retries} attempts"
+        translation_domain=DOMAIN,
+        translation_key="archive_mount_missing",
+        translation_placeholders={"path": path, "retries": str(retries)},
     )
 
 
@@ -154,9 +180,9 @@ async def _async_archive(hass: HomeAssistant, call: ServiceCall) -> None:
     """Archive one event's clip for as long as its entry is loaded."""
     client, device_udid = _find_client(hass, call.data.get("device_udid"))
     coordinator: AiwitCoordinator = next(
-        data["coordinator"]
-        for data in hass.data[DOMAIN].values()
-        if data["client"] is client
+        data.coordinator
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if (data := loaded_data(entry)) and data.client is client
     )
     await coordinator.async_run(_async_archive_clip(hass, client, device_udid, call))
 
@@ -164,14 +190,9 @@ async def _async_archive(hass: HomeAssistant, call: ServiceCall) -> None:
 async def _async_archive_clip(
     hass: HomeAssistant, client: AiwitClient, device_udid: str, call: ServiceCall
 ) -> None:
-    """Archive one event's clip.
+    """Convert the clip of an event to MP4 once the cloud has published it.
 
-    Les attentes (delay + retry_delay) se font avec asyncio.sleep : aucun
-    thread de l'executor HA n'est bloque pendant que le cloud publie le clip
-    (avant : 1 a 3 min de thread bloque par evenement).
-
-    Optional require_mount: wait until that path is a directory before writing
-    (typical use: /media/your_storage so USB is mounted after reboot).
+    `require_mount` is a folder that has to exist first, for example a USB disk.
     """
     event_type = call.data["event_type"]
     event_ts = call.data["event_timestamp"]
@@ -196,27 +217,29 @@ async def _async_archive_clip(
                     path = await hass.async_add_executor_job(
                         _download_and_convert, client, clip, output_root, 15
                     )
-                    _LOGGER.info("Aiwit: archived %s -> %s", device_udid, path)
+                    _LOGGER.info("Archived a clip as %s", path)
                     return
-                _LOGGER.debug(
-                    "Aiwit: clip %s/%s pas encore publie (essai %d/%d)",
-                    device_udid, event_type, attempt + 1, retries,
-                )
+                _LOGGER.debug("The clip is not published yet (%d/%d)", attempt + 1, retries)
             except Exception as err:  # noqa: BLE001
                 last_error = err
-                _LOGGER.debug("Aiwit: archive essai %d/%d: %s", attempt + 1, retries, err)
+                _LOGGER.debug(
+                    "Archiving failed (%d/%d): %s",
+                    attempt + 1,
+                    retries,
+                    type(err).__name__,
+                )
             if attempt + 1 < retries:
                 await asyncio.sleep(retry_delay)
         if last_error:
             raise last_error
         _LOGGER.warning(
-            "Aiwit: aucun clip cloud pour l'event %s/%s a %s apres %d essais",
-            device_udid, event_type, event_ts, retries,
+            "The cloud has no clip for the event %s at %s", event_type, event_ts
         )
-    except Exception:  # noqa: BLE001
-        _LOGGER.exception(
-            "Aiwit: archive_event_clip failed for %s event=%s at %s",
-            device_udid, event_type, event_ts,
+    except Exception as err:  # noqa: BLE001
+        # The message of a network error can hold the session of the account.
+        detail = err if isinstance(err, HomeAssistantError) else type(err).__name__
+        _LOGGER.error(
+            "Cannot archive the clip of the event %s at %s: %s", event_type, event_ts, detail
         )
 
 
@@ -235,7 +258,16 @@ async def _async_start_local(
     expected_uid = expected_camera(hass, entry)
     if expected_uid and not async_may_serve(hass, entry, expected_uid):
         raise ConfigEntryNotReady(
-            f"The camera {expected_uid} belongs to another Aiwit entry"
+            f"The camera {expected_uid[-8:]} belongs to another Aiwit entry"
+        )
+
+    async def _async_notify_paired(uid: str) -> None:
+        options = "notification.options"
+        persistent_notification.async_create(
+            hass,
+            await async_text(hass, "selector", f"{options}.camera_paired", camera=uid),
+            title=await async_text(hass, "selector", f"{options}.camera_paired_title"),
+            notification_id=f"{DOMAIN}_paired_{entry.entry_id}",
         )
 
     @callback
@@ -243,15 +275,12 @@ async def _async_start_local(
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, CONF_LOCAL_UDID: uid}
         )
-        if expected_uid is None:
-            persistent_notification.async_create(
-                hass,
-                f"The camera `{uid}` is paired with the full-local mode. Every other "
-                "camera is refused. If this is not your camera, open the options of the "
-                "integration and forget the paired camera.",
-                title="Aiwit: camera paired",
-                notification_id=f"{DOMAIN}_paired_{entry.entry_id}",
-            )
+        if expected_uid is not None:
+            return
+        hass.async_create_task(_async_notify_paired(uid))
+        if uid in coordinator.devices:
+            # The camera has the entities of a camera that only the cloud serves.
+            hass.config_entries.async_schedule_reload(entry.entry_id)
 
     local = LocalServer(
         hass,
@@ -259,14 +288,19 @@ async def _async_start_local(
         owner=entry.entry_id,
         config=ServerConfig(
             advertise_ip=entry.options[CONF_ADVERTISE_IP],
-            pk=entry.options[CONF_PK],
         ),
-        camera_host=entry.options[CONF_CAMERA_HOST],
+        camera_host=CAMERA_HOST,
         upstream_dns=entry.options[CONF_UPSTREAM_DNS],
         rtsp_port=entry.options[CONF_RTSP_PORT],
         rtsp_lan=entry.options.get(CONF_RTSP_LAN, False),
         max_watch_minutes=entry.options.get(
             CONF_MAX_WATCH_MINUTES, DEFAULT_MAX_WATCH_MINUTES
+        ),
+        event_pictures=entry.options.get(CONF_EVENT_PICTURES, True),
+        proxy_port_80=entry.options.get(CONF_PROXY_PORT_80, False),
+        storage_confirmed=entry.options.get(CONF_STORAGE_CONFIRMED, False),
+        motion_picture_interval=entry.options.get(
+            CONF_MOTION_PICTURE_INTERVAL, DEFAULT_MOTION_PICTURE_INTERVAL
         ),
         dns_server=entry.options.get(CONF_DNS_SERVER, True),
         expected_uid=expected_uid,
@@ -286,32 +320,70 @@ async def _async_start_local(
     return local
 
 
-def _platforms(client: AiwitClient | None) -> list[Platform]:
-    return PLATFORMS if client else LOCAL_PLATFORMS
+def _platforms(entry: ConfigEntry) -> list[Platform]:
+    return (
+        LOCAL_PLATFORMS if entry.options.get(CONF_MODE) == MODE_FULL_LOCAL else PLATFORMS
+    )
 
 
 @callback
-def _async_remove_cloud_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove the entities of the platforms that need the vendor cloud."""
+def _async_remove_unused_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the entities that the mode of the entry does not have."""
+    is_local = entry.options.get(CONF_MODE) == MODE_FULL_LOCAL
+    unused = _REPLACED + (_NOT_LOCAL if is_local else _NOT_CLOUD)
     registry = er.async_get(hass)
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
-        if entity.domain in CLOUD_PLATFORMS:
+        if (is_local and entity.domain in CLOUD_PLATFORMS) or entity.unique_id.endswith(
+            unused
+        ):
             registry.async_remove(entity.entity_id)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Drop unused settings and entities, and move the pictures to a private folder."""
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        hass.config_entries.async_update_entry(
+            entry,
+            data={k: v for k, v in entry.data.items() if k not in _UPLOAD_DATA},
+            options={k: v for k, v in entry.options.items() if k not in _UPLOAD_OPTIONS},
+            minor_version=2,
+        )
+    if entry.minor_version < 3:
+        data, options = dict(entry.data), dict(entry.options)
+        for key in _FIXED_OPTIONS:
+            options.pop(key, None)
+        folder = data.pop(CONF_THUMBNAIL_PATH, None)
+        if not options.get(CONF_THUMBNAIL_PATH):
+            options.pop(CONF_THUMBNAIL_PATH, None)
+            if folder:
+                options[CONF_THUMBNAIL_PATH] = folder
+        if CONF_THUMBNAIL_PATH not in options:
+            try:
+                await hass.async_add_executor_job(move_public_pictures, hass)
+            except OSError as err:
+                _LOGGER.warning("Cannot move the pictures to the private folder: %s", err)
+        registry = er.async_get(hass)
+        for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if entity.domain == "sensor" and entity.unique_id.endswith("_online"):
+                registry.async_remove(entity.entity_id)
+        hass.config_entries.async_update_entry(
+            entry, data=data, options=options, minor_version=3
+        )
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: AiwitConfigEntry) -> bool:
     """Set up Aiwit from a config entry."""
-    # Options take precedence; empty = default www/aiwit
-    thumbnail_path = entry.options.get(CONF_THUMBNAIL_PATH) or entry.data.get(
-        CONF_THUMBNAIL_PATH
-    )
+    thumbnail_path = entry.options.get(CONF_THUMBNAIL_PATH)
 
     login_sign_key = entry.data.get(CONF_LOGIN_SIGN_KEY, "")
     socket_key = entry.data.get(CONF_SOCKET_KEY, "")
     full_local = entry.options.get(CONF_MODE) == MODE_FULL_LOCAL
     has_cloud = bool(entry.data.get(CONF_USERNAME) and login_sign_key and socket_key)
     if not has_cloud and not full_local:
-        # Entries created before 0.7.12 have no keys: ask for them (reauth flow)
+        # The reauth flow asks for the missing keys.
         raise ConfigEntryAuthFailed(
             "Aiwit client keys are missing. Run tools/extract_keys.py on the "
             "official app package and enter the keys."
@@ -324,47 +396,67 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             udid=entry.data.get(CONF_UDID),
             login_sign_key=login_sign_key,
             socket_key=socket_key,
+            session_id=async_take_session(hass, entry.data),
         )
         if has_cloud
         else None
     )
     coordinator = AiwitCoordinator(hass, client, thumbnail_path=thumbnail_path)
 
-    local = await _async_start_local(hass, entry, coordinator) if full_local else None
-
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = {
-        "client": client,
-        "coordinator": coordinator,
-        "local": local,
-    }
-
-    if client is None:
-        _async_remove_cloud_entities(hass, entry)
+    entry.runtime_data = data = AiwitData(client, coordinator, _platforms(entry))
+    _async_remove_unused_entities(hass, entry)
 
     try:
+        if full_local:
+            data.local = await _async_start_local(hass, entry, coordinator)
         await coordinator.async_start()
-        await hass.config_entries.async_forward_entry_setups(entry, _platforms(client))
+        await hass.config_entries.async_forward_entry_setups(entry, data.platforms)
     except BaseException:
-        if local:
-            await local.async_stop()
+        await _async_stop(data)
         raise
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def _async_stop(data: AiwitData) -> None:
+    if data.local:
+        await data.local.async_stop()
+    await data.coordinator.async_stop()
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: AiwitConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(
-        entry, _platforms(hass.data[DOMAIN][entry.entry_id]["client"])
+        entry, entry.runtime_data.platforms
     )
     if unload_ok:
-        data = hass.data[DOMAIN].pop(entry.entry_id)
-        coordinator: AiwitCoordinator = data["coordinator"]
-        if local := data["local"]:
-            await local.async_stop()
-        await coordinator.async_stop()
+        await _async_stop(entry.runtime_data)
+        if client := entry.runtime_data.client:
+            async_keep_session(hass, entry.data, client.session_id, replace=False)
         async_clear_issues(hass, entry)
     return unload_ok
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """Let the user delete a camera that the entry does not get from its account.
+
+    Deleting the paired camera opens the pairing again.
+    """
+    udids = {udid for domain, udid in device.identifiers if domain == DOMAIN}
+    loaded = loaded_data(entry)
+    client = loaded.client if loaded else None
+    if client and udids & set(client.known_devices):
+        return False
+    if loaded:
+        for udid in udids:
+            loaded.coordinator.devices.pop(udid, None)
+    if entry.data.get(CONF_LOCAL_UDID) in udids:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_LOCAL_UDID: None}
+        )
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+    return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

@@ -1,127 +1,96 @@
-"""Switch entity — motion detection on/off (property confirmed: motion_enable)."""
+"""Switches: motion and human detection."""
 
 from __future__ import annotations
 
-from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from typing import Any
 
-from .const import DOMAIN
-from .coordinator import AiwitCoordinator
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
+
+from .const import MOTION_DELAY_MIN
+from .coordinator import AiwitConfigEntry, AiwitCoordinator
+from .entity import AiwitEntity, async_add_per_camera
+from .local.manager import LocalServer
+from .motion import AiwitMotionEntity
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: AiwitCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    known: set[str] = set()
+    data = entry.runtime_data
+    coordinator = data.coordinator
 
-    @callback
-    def _add_for_devices() -> None:
-        new = []
-        for udid in coordinator.devices:
-            if udid in known:
-                continue
-            known.add(udid)
-            new.append(AiwitMotionEnableSwitch(coordinator, entry, udid))
-            new.append(AiwitHumanDetectionSwitch(coordinator, entry, udid))
-        if new:
-            async_add_entities(new)
+    def _create(udid: str) -> list[AiwitEntity]:
+        local = data.local if udid == coordinator.local_udid else None
+        entities: list[AiwitEntity] = [AiwitMotionSwitch(coordinator, udid, local)]
+        if data.local is None:
+            entities.append(AiwitHumanDetectionSwitch(coordinator, udid))
+        return entities
 
-    entry.async_on_unload(coordinator.async_add_listener(_add_for_devices))
-    _add_for_devices()
+    async_add_per_camera(entry, async_add_entities, _create)
 
 
-class AiwitMotionEnableSwitch(CoordinatorEntity[AiwitCoordinator], SwitchEntity):
+class AiwitMotionSwitch(AiwitMotionEntity, SwitchEntity, RestoreEntity):
+    """Motion detection: the change that waits for the camera, or else its last report."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self, coordinator: AiwitCoordinator, udid: str, local: LocalServer | None
+    ) -> None:
+        super().__init__(coordinator, udid, "motion_detection", local)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if last := await self.async_get_last_extra_data():
+            level = last.as_dict().get("level")
+            self.coordinator.async_restore(self._udid, "pir_level", level)
+        if self._local:
+            self._local.restore_settings()
+
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData:
+        return RestoredExtraData({"level": self._dev.pir_level})
+
+    @property
+    def is_on(self) -> bool | None:
+        level = self._wanted_level
+        return None if level is None else level > 0
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._async_set_level(
+            self._wanted_level or self._dev.motion_delay or MOTION_DELAY_MIN
+        )
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        if self._pending:
+            self._dev.motion_delay = self._pending
+        await self._async_set_level(0)
+
+
+class AiwitHumanDetectionSwitch(AiwitEntity, SwitchEntity):
+    """Human detection; only the account that owns the camera can change it.
+
+    A select entity holds its accuracy.
     """
-    Active/désactive la détection de mouvement (property `motion_enable`,
-    nom de clé confirmé par décompilation -- cf. w1/v5.java, p2/e.java).
 
-    ⚠️ Comme le contrôle PIR sensitivity, l'écriture nécessite probablement
-    un compte "master" (admin) -- silencieusement ignorée avec le compte
-    secondaire recommandé. Désactivée par défaut pour la même raison.
-    """
-
-    _attr_has_entity_name = True
-    _attr_name = "Motion detection"
-    _attr_device_class = SwitchDeviceClass.SWITCH
     _attr_entity_category = EntityCategory.CONFIG
     _attr_entity_registry_enabled_default = False
 
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
-        self._attr_unique_id = f"{udid}_motion_enable"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
+    def __init__(self, coordinator: AiwitCoordinator, udid: str) -> None:
+        super().__init__(coordinator, udid, "human_detection")
 
     @property
     def is_on(self) -> bool | None:
-        dev = self.coordinator.devices.get(self._udid)
-        return dev.motion_enable if dev else None
+        return self._dev.nn_label
 
-    async def async_turn_on(self, **kwargs) -> None:
-        await self.hass.async_add_executor_job(
-            self.coordinator.set_motion_enable, self._udid, True
-        )
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_human_detection(self._udid, enabled=True)
 
-    async def async_turn_off(self, **kwargs) -> None:
-        await self.hass.async_add_executor_job(
-            self.coordinator.set_motion_enable, self._udid, False
-        )
-
-
-class AiwitHumanDetectionSwitch(CoordinatorEntity[AiwitCoordinator], SwitchEntity):
-    """Détection humaine on/off (propriété ``nn_label``, 0/1).
-
-    Clé confirmée par désassemblage de l'app (écran « Human Detection ») ;
-    l'association précise du libellé reste à valider par un test réel.
-    La précision (3 niveaux) est dans ``select.*_humanoid_detection``.
-    """
-
-    _attr_has_entity_name = True
-    _attr_name = "Human detection"
-    _attr_icon = "mdi:account-eye"
-    _attr_device_class = SwitchDeviceClass.SWITCH
-    _attr_entity_category = EntityCategory.CONFIG
-    _attr_entity_registry_enabled_default = True
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
-        self._attr_unique_id = f"{udid}_human_detection"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
-
-    @property
-    def is_on(self) -> bool | None:
-        dev = self.coordinator.devices.get(self._udid)
-        return dev.nn_label if dev else None
-
-    async def async_turn_on(self, **kwargs) -> None:
-        await self.hass.async_add_executor_job(
-            self.coordinator.set_nn_label, self._udid, True
-        )
-
-    async def async_turn_off(self, **kwargs) -> None:
-        await self.hass.async_add_executor_job(
-            self.coordinator.set_nn_label, self._udid, False
-        )
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_human_detection(self._udid, enabled=False)

@@ -12,7 +12,7 @@ from local.control import ControlServer, ServerConfig
 from local.dns import DnsServer
 from local.media import MediaReceiver
 from local.rtsp import VideoHub
-from test_control import PK, UID, free_ports
+from test_control import UID, free_ports
 
 PATH = Path(__file__).parents[2] / "tools" / "fake_camera.py"
 SPEC = importlib.util.spec_from_file_location("fake_camera", PATH)
@@ -36,29 +36,33 @@ class Lab:
     """The servers of the full-local mode and one emulated camera."""
 
     def __init__(self, **settings):
-        dns, http, cmd, udp, stun, enc, video, audio, speak, self.dead = free_ports(10)
+        dns, http, cmd, udp, stun, enc, video, audio, speak, p2p, self.dead = free_ports(11)
         self.hellos, self.properties, self.gone, self.packets = [], [], [], []
+        self.sounds, self.answers, self.confirmed = [], [], []
         config = ServerConfig(
-            "127.0.0.1", PK, http, cmd, udp, stun, enc, video, audio, speak
+            "127.0.0.1", http, cmd, udp, p2p, stun, enc, video, audio, speak
         )
         self.hub = VideoHub()
         self.control = ControlServer(
             config,
             on_hello=self.hellos.append,
+            on_key=lambda pk: self.media.set_key(pk),
             on_properties=lambda _, values: self.properties.append(values),
             on_disconnect=self.gone.append,
+            on_property_set=lambda _, values, ok: self.confirmed.append((values, ok)),
+            on_card_formatted=lambda _, answer: self.answers.append(answer),
             host="127.0.0.1",
         )
         self.media = MediaReceiver(
-            pk=PK.encode(),
             on_video=self._on_video,
+            on_audio=self.sounds.append,
             host="127.0.0.1",
             video_port=video,
             audio_port=audio,
             speak_port=speak,
         )
         self.dns = DnsServer(
-            spoof_host="api.gdxp.com",
+            hosts=["api.gdxp.com"],
             answer_ip="127.0.0.1",
             upstream="127.0.0.1",
             host="127.0.0.1",
@@ -118,6 +122,7 @@ async def test_session_from_wake_to_sleep():
         assert {"battery_level": 87, "rssi": -58} in lab.properties
         assert lab.hub.last_keyframe.startswith(b"\0\0\0\1" + SPS)
         assert lab.camera.stats.retransmits
+        assert {p.payload for p in lab.sounds} == {fake_camera.SILENCE[7:]}
         assert lab.camera.stats.dropped_frames == 0
         assert lab.camera.stats.speak_replies >= 1
 
@@ -128,7 +133,11 @@ async def test_session_from_wake_to_sleep():
         lab.camera.press("RING")
         await until(lambda: len(lab.hellos) == 2)
         assert lab.hellos[1].wakeup_type == "RING"
-        assert lab.camera.stats.missed_accepts == 1
+        frames = lab.camera.stats.frames
+        await asyncio.sleep(0.1)
+        assert lab.camera.stats.frames == frames
+        lab.control.end_session()
+        await until(lambda: lab.camera.stats.missed_accepts == 1)
 
 
 @pytest.mark.asyncio
@@ -151,3 +160,55 @@ async def test_restart_replaces_the_stale_cmd_address():
         lab.camera.press("OTHER")
         await until(lambda: lab.hellos)
         assert lab.hellos[0].wakeup_type == "OTHER"
+
+
+@pytest.mark.asyncio
+async def test_motion_level_survives_the_sleep():
+    async with Lab() as lab:
+        lab.control.motion_level = 15
+        await until(lambda: any(p.get("PIR") == 15 for p in lab.properties))
+        lab.control.set_property("PIR", 0)
+        await until(lambda: lab.camera.motion_level == 0)
+        lab.control.motion_level = 0
+        lab.control.end_session()
+        await until(lambda: any(p.get("sd_size") == 7385 for p in lab.properties))
+        await until(lambda: lab.gone == [UID])
+        lab.properties.clear()
+        lab.camera.press("RING")
+        await until(lambda: any(p.get("PIR") == 0 for p in lab.properties))
+        assert lab.camera.motion_level == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "free"), [(0, 7385), (-3, 6658)])
+async def test_card_is_formatted(error, free):
+    async with Lab(format_seconds=0.1, format_error=error) as lab:
+        await until(lambda: lab.camera.stats.state == "streaming")
+        lab.control.format_card()
+        await until(lambda: lab.answers)
+        (answer,) = lab.answers
+        assert (answer["err_no"], answer["ret"]) == (error, error)
+        assert answer["info"] == {"tf_volume": 7385, "tf_free_space": free}
+
+
+@pytest.mark.asyncio
+async def test_settings_change_in_a_session_without_video():
+    async with Lab() as lab:
+        await until(lambda: lab.hellos)
+        lab.control.end_session()
+        await until(lambda: lab.gone == [UID])
+        frames = lab.camera.stats.frames
+
+        lab.control.streams = False
+        lab.control.request_wake()
+        assert lab.control.is_waking
+        await until(lambda: len(lab.hellos) == 2)
+        assert not lab.control.is_waking
+        lab.control.set_property("PIR", 1792)
+        lab.control.set_property("ring_volume", 30)
+        await until(lambda: len(lab.confirmed) == 2)
+        assert lab.confirmed == [({"PIR": 1792}, True), ({"ring_volume": 30}, True)]
+        lab.control.end_session()
+        await until(lambda: len(lab.gone) == 2)
+        assert (lab.camera.motion_level, lab.camera.ring_volume) == (7, 30)
+        assert lab.camera.stats.frames == frames

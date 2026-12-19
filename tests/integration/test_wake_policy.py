@@ -23,7 +23,7 @@ def watch_options() -> dict:
 
 @pytest.fixture
 async def entry(hass, watch_options):
-    entry = make_entry({**LOCAL_OPTIONS, **watch_options}, data={**ENTRY_DATA, "local_udid": UID})
+    entry = make_entry({**LOCAL_OPTIONS, "event_pictures": False, **watch_options}, data={**ENTRY_DATA, "local_udid": UID})
     await setup(hass, entry)
     return entry
 
@@ -35,7 +35,10 @@ def control(entry) -> fakes.ControlServer:
 
 @pytest.fixture
 def hub(entry) -> fakes.VideoHub:
-    return fakes.RtspServer.last().args[0]
+    """The hub of a camera that sends video."""
+    hub = fakes.RtspServer.last().args[0]
+    hub.is_live = True
+    return hub
 
 
 @pytest.fixture
@@ -114,7 +117,7 @@ async def test_session_lasts_while_someone_watches(control, hub, wait) -> None:
 
 
 async def test_open_view_between_retries_keeps_the_session(
-    hass, control, camera_id, wait
+    hass, control, hub, camera_id, wait
 ) -> None:
     entity = hass.data["camera"].get_entity(camera_id)
     entity.stream = Mock(available=False)
@@ -279,5 +282,76 @@ async def test_watch_limit_defaults_to_ten_minutes(hass, entry) -> None:
     options = {k: v for k, v in entry.options.items() if k != "max_watch_minutes"}
     hass.config_entries.async_update_entry(entry, options=options)
     await hass.config_entries.async_reload(entry.entry_id)
-    local = hass.data[DOMAIN][entry.entry_id]["local"]
+    local = entry.runtime_data.local
     assert local._max_watch_minutes == 10
+
+
+async def test_watched_session_without_video_ends_and_is_not_restarted(
+    control, hub, wait
+) -> None:
+    on_demand = fakes.RtspServer.last().kwargs["on_demand"]
+    assert on_demand()
+    hub.is_live = False
+    hub.viewer_count = 1
+    hello(control, "WIFI")
+    await wait(19)
+    assert (control.ended, hub.aborted) == (0, 0)
+    await wait(1)
+    assert (control.ended, hub.aborted) == (1, 1)
+
+    hub.viewer_count = 0
+    await wait(5)
+    assert control.ended == 2
+    control.kwargs["on_disconnect"](UID)
+    for _ in range(8):
+        await wait(10)
+        assert on_demand() is False
+    assert control.wakes == 1
+
+    await wait(5)
+    assert on_demand()
+    assert control.wakes == 2
+
+
+async def test_video_that_stops_ends_a_watched_session(control, hub, wait) -> None:
+    hub.viewer_count = 1
+    hello(control, "WIFI")
+    await wait(60)
+    assert control.ended == 0
+    hub.is_live = False
+    await wait(20)
+    assert control.ended == 1
+
+
+async def test_visitor_may_be_watched_after_a_failed_session(control, hub, wait) -> None:
+    on_demand = fakes.RtspServer.last().kwargs["on_demand"]
+    hub.is_live = False
+    hub.viewer_count = 1
+    hello(control, "WIFI")
+    await wait(20)
+    control.kwargs["on_disconnect"](UID)
+    assert on_demand() is False
+    hello(control, "RING")
+    assert on_demand()
+    hub.is_live = True
+    await wait(60)
+    assert control.ended == 1
+
+
+@pytest.mark.parametrize("wakeup_type", ["PIR", "RING"])
+async def test_visit_without_video_is_replaced_by_a_requested_wake(
+    control, hub, wait, wakeup_type
+) -> None:
+    hub.is_live = False
+    hub.viewer_count = 1
+    hello(control, wakeup_type)
+    await wait(7)
+    assert (control.ended, control.wakes) == (0, 0)
+    await wait(2)
+    assert (control.ended, control.wakes, hub.aborted) == (1, 1, 0)
+    control.kwargs["on_disconnect"](UID)
+    hello(control, "WIFI")
+    await wait(19)
+    assert control.ended == 1
+    await wait(1)
+    assert (control.ended, control.wakes, hub.aborted) == (2, 1, 1)

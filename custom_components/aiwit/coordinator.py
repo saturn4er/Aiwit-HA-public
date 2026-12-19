@@ -6,32 +6,43 @@ import asyncio
 from collections.abc import Awaitable, Coroutine
 import logging
 import re
-from pathlib import Path
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .client import AiwitClient, decode_battery_level
 from .const import (
-    RING_VOLUME_TIMEOUT,
+    DEFAULT_MODEL,
     DOMAIN,
     EVENT_AIWIT,
     EVENT_THUMBNAIL,
-    THUMBNAIL_WWW_DIR,
+    FORMAT_PING_INTERVAL,
+    FORMAT_TIMEOUT,
+    LOWEST_REPORTED_LEVEL,
+    MANUFACTURER,
     MOTION_OFF_DELAY,
     RING_OFF_DELAY,
+    RING_VOLUME_TIMEOUT,
     STATUS_RETRY_DELAYS,
     THUMBNAIL_FETCH_DELAY,
     THUMBNAIL_RETRIES,
     THUMBNAIL_RETRY_DELAY,
+    device_name,
 )
 from .pairing import async_camera_found, async_check_account, async_may_serve
+from .picture_store import PictureStore
+
+if TYPE_CHECKING:
+    from .local.manager import LocalServer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,9 +86,23 @@ def normalize_local_properties(data: dict[str, Any]) -> dict[str, Any]:
 
     pir = _take_int("PIR")
     if pir is not None:
-        # The camera holds the level in the high byte, the cloud reports it as is.
-        props["PIR"] = pir >> 8 if pir > 0xFF else pir
+        props["PIR"] = pir
     return props
+
+
+def _storage_size(data: dict[str, Any]) -> tuple[int, int] | None:
+    """Return the size and the free space of the SD card in MiB, None if not reported.
+
+    The camera reports -1 while it has not read the card.
+    """
+    for keys in (("sd_size", "sd_free_size"), ("tf_volume", "tf_free_space")):
+        try:
+            size, free = (int(data[key]) for key in keys)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if size >= 0 and free >= 0:
+            return size, free
+    return None
 
 
 @dataclass
@@ -86,16 +111,26 @@ class DeviceData:
     ring: bool = False
     motion: bool = False
     battery: Optional[int] = None
-    charging: bool = False
+    charging: Optional[bool] = None
     rssi: Optional[int] = None
     online: bool = False
+    # Full-local: whether the camera, asleep or awake, is in reach; None until it is known.
+    reachable: Optional[bool] = None
     ssid: Optional[str] = None
     firmware: Optional[str] = None
     mcu_ver: Optional[str] = None
+    model: Optional[str] = None
+    # Motion detection: 0 is off, 1 (fast) to 25 (slow) is on.
     pir_level: Optional[int] = None
-    motion_enable: Optional[bool] = None
+    # The level in the last report of the camera, which rounds the lowest ones up.
+    pir_reported: Optional[int] = None
+    # The level that applies while the detection is on.
+    motion_delay: Optional[int] = None
+    # SD card, in MiB.
+    sd_size: Optional[int] = None
+    sd_free: Optional[int] = None
     nn_sens: Optional[int] = None
-    nn_label: Optional[bool] = None  # detection humaine on/off
+    nn_label: Optional[bool] = None  # human detection
     image_path: Optional[str] = None
     image_clip: Optional[str] = None
     ring_volume: Optional[int] = None
@@ -105,11 +140,44 @@ class DeviceData:
     last_motion: Optional[datetime] = None
     image_bytes: Optional[bytes] = None
     image_updated: Optional[datetime] = None
-    extra: dict[str, Any] = field(default_factory=dict)
+    # The event that the picture belongs to; full-local also tells when it was taken.
+    image_event: Optional[str] = None
+    image_event_time: Optional[datetime] = None
+    image_taken: Optional[datetime] = None
 
 
-def _volume_error(key: str) -> HomeAssistantError:
-    return HomeAssistantError(translation_domain=DOMAIN, translation_key=key)
+@dataclass
+class AiwitData:
+    """What a loaded entry runs; an entry without an account has no client."""
+
+    client: AiwitClient | None
+    coordinator: AiwitCoordinator
+    platforms: list[Platform]
+    local: LocalServer | None = None
+
+
+type AiwitConfigEntry = ConfigEntry[AiwitData]
+
+
+# Properties that the camera confirms, with the name of their error messages.
+CONFIRMED_PROPERTIES = {"ring_volume": "ring_volume", "PIR": "motion_sensitivity"}
+
+
+def _property_error(key: str, error: str) -> HomeAssistantError:
+    return HomeAssistantError(
+        translation_domain=DOMAIN,
+        translation_key=f"{CONFIRMED_PROPERTIES[key]}_{error}",
+    )
+
+
+def _format_error(error: str) -> HomeAssistantError:
+    return HomeAssistantError(
+        translation_domain=DOMAIN, translation_key=f"sd_format_{error}"
+    )
+
+
+# The error number of a camera that is busy with a live view or a playback.
+_CAMERA_BUSY = -3
 
 
 class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
@@ -131,8 +199,7 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
             update_interval=None,  # push-driven
         )
         self.client = client
-        # Absolute dir for thumbnails, or None/empty = default <config>/www/aiwit
-        self.thumbnail_path = (thumbnail_path or "").strip() or None
+        self._pictures = PictureStore(hass, thumbnail_path)
         self.devices: dict[str, DeviceData] = {}
         self._ring_unsub: dict[str, Any] = {}
         self._motion_unsub: dict[str, Any] = {}
@@ -144,11 +211,19 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         self._announced_thumbs: set[tuple[str, str, str]] = set()
         self.local_udid: str | None = None
         self._served_locally = False
-        self._volume_requests: dict[str, tuple[int, asyncio.Future[bool]]] = {}
+        self._property_requests: dict[
+            tuple[str, str], tuple[int, asyncio.Future[bool]]
+        ] = {}
+        self._format_requests: dict[str, asyncio.Future[None]] = {}
         # Empty once the camera has reported.
         self._status_retries: dict[str, list[CALLBACK_TYPE]] = {}
         self._streaming: set[str] = set()
+        # The human detection that was sent and that the camera has not reported yet.
+        self._sent_detection: dict[str, tuple[bool | None, int | None]] = {}
         self._relay_listeners: dict[str, Callable[[dict], None]] = {}
+        self._event_listeners: dict[tuple[str, str], Callable[[], None]] = {}
+        # The details of each camera that the device registry has.
+        self._registered: dict[str, tuple] = {}
 
         if client is None:
             return
@@ -160,9 +235,13 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         )
         client.on_state = self._from_client(self._on_state)
         client.on_property_set = self._from_client(self._on_cloud_property_set)
+        client.on_card_formatted = self._from_client(self._on_cloud_card_formatted)
         client.on_relay = self._from_client(self._on_relay)
         client.on_account_devices = partial(
             hass.loop.call_soon_threadsafe, self._on_account_devices
+        )
+        client.on_login_refused = partial(
+            hass.loop.call_soon_threadsafe, self._on_login_refused
         )
         client.on_connected = partial(
             hass.loop.call_soon_threadsafe, self._on_connected
@@ -205,6 +284,21 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
 
         return _remove
 
+    @callback
+    def async_listen_events(
+        self, udid: str, kind: str, listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Call listener for every event of a kind, also for one that came before it."""
+        self._event_listeners[udid, kind] = listener
+        if (udid, kind) in self._last_archive_event:
+            listener()
+
+        @callback
+        def _remove() -> None:
+            self._event_listeners.pop((udid, kind), None)
+
+        return _remove
+
     def _on_relay(self, udid: str, session: dict) -> None:
         if listener := self._relay_listeners.get(udid):
             listener(session)
@@ -218,43 +312,122 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         """The camera answered a change of its properties, or the cloud refused it."""
         if ok:
             self._camera_reported(udid)
-        value = values.get("ring_volume")
-        if ok and value is not None:
-            self._on_device_properties(udid, {"ring_volume": value})
-        wanted, request = self._volume_requests.get(udid, (None, None))
-        if request is None or request.done():
-            return
-        if not ok:
-            if value in (None, wanted):
-                request.set_exception(_volume_error("ring_volume_refused"))
-        elif value == wanted:
-            request.set_result(True)
+        for key in CONFIRMED_PROPERTIES:
+            value = values.get(key)
+            if ok and value is not None:
+                self._on_device_properties(udid, {key: value})
+            wanted, request = self._property_requests.get((udid, key), (None, None))
+            if request is None or request.done():
+                continue
+            if not ok:
+                if value in (None, wanted):
+                    request.set_exception(_property_error(key, "refused"))
+            elif value == wanted:
+                request.set_result(True)
 
     async def async_change_ring_volume(
         self, udid: str, value: int, send: Callable[[], Awaitable[None]]
     ) -> bool:
-        """Send a new volume and wait until the camera confirms it.
+        """Send a new volume and wait until the camera confirms it."""
+        return await self.async_change_property(udid, "ring_volume", value, send)
+
+    async def async_change_property(
+        self, udid: str, key: str, value: int, send: Callable[[], Awaitable[None]]
+    ) -> bool:
+        """Send a new value of a property and wait until the camera confirms it.
 
         Returns False as soon as a newer change replaces this one.
         """
-        _, previous = self._volume_requests.get(udid, (None, None))
+        _, previous = self._property_requests.get((udid, key), (None, None))
         if previous and not previous.done():
             previous.set_result(False)
         request = self.hass.loop.create_future()
-        self._volume_requests[udid] = (value, request)
+        self._property_requests[udid, key] = (value, request)
         try:
             await send()
             async with asyncio.timeout(RING_VOLUME_TIMEOUT):
                 return await request
         except TimeoutError as err:
-            raise _volume_error("ring_volume_unconfirmed") from err
+            raise _property_error(key, "unconfirmed") from err
         except ConnectionError as err:
             if request.done() and not request.exception():
                 return request.result()
-            raise _volume_error("ring_volume_offline") from err
+            raise _property_error(key, "offline") from err
         finally:
-            if self._volume_requests.get(udid) == (value, request):
-                del self._volume_requests[udid]
+            if self._property_requests.get((udid, key)) == (value, request):
+                del self._property_requests[udid, key]
+
+    def _on_cloud_card_formatted(self, udid: str, answer: dict) -> None:
+        if not self._is_served_locally(udid):
+            self.async_card_formatted(udid, answer)
+
+    @callback
+    def is_formatting(self, udid: str) -> bool:
+        return udid in self._format_requests
+
+    @callback
+    def async_card_formatted(self, udid: str, answer: dict[str, Any]) -> None:
+        """The camera answered the request to format its SD card, or the cloud refused it."""
+        error_numbers = answer.get("err_no", 0), answer.get("ret", 0)
+        info = answer.get("info")
+        size = _storage_size(info) if isinstance(info, dict) else None
+        error = None
+        if any(error_numbers):
+            _LOGGER.warning("The SD card was not formatted (err_no %s, ret %s)", *error_numbers)
+            error = "busy" if _CAMERA_BUSY in error_numbers else "failed"
+        elif size is None:
+            error = "failed"
+        else:
+            self._on_device_info(udid, info)
+            if size[0] == 0:
+                error = "no_card"
+        request = self._format_requests.get(udid)
+        if request is None or request.done():
+            return
+        if error:
+            request.set_exception(_format_error(error))
+        else:
+            request.set_result(None)
+
+    async def async_format_card(
+        self, udid: str | None, send: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Erase the SD card and wait until the camera confirms it.
+
+        ``send`` returns once the request is on its way, or raises ConnectionError.
+        """
+        if udid is None:
+            raise _format_error("offline")
+        if udid in self._format_requests:
+            raise _format_error("running")
+        request = self.hass.loop.create_future()
+        self._format_requests[udid] = request
+        try:
+            await send()
+            _LOGGER.warning("Sent the camera %s the request to erase its SD card", udid[-8:])
+            async with asyncio.timeout(FORMAT_TIMEOUT):
+                await request
+        except TimeoutError as err:
+            raise _format_error("unconfirmed") from err
+        except ConnectionError as err:
+            raise _format_error("offline") from err
+        finally:
+            del self._format_requests[udid]
+
+    async def async_format_card_through_cloud(self, udid: str) -> None:
+        """Erase the SD card through the cloud, and keep the camera awake meanwhile."""
+
+        async def _keep_awake() -> None:
+            while True:
+                await asyncio.sleep(FORMAT_PING_INTERVAL)
+                await self.hass.async_add_executor_job(self.client.ping_device, udid)
+
+        send = partial(self.hass.async_add_executor_job, self.client.format_card, udid)
+        pings = self.async_create_task(_keep_awake())
+        try:
+            await self.async_format_card(udid, send)
+        finally:
+            pings.cancel()
 
     @callback
     def _expect_report(self, udid: str) -> None:
@@ -268,8 +441,12 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
 
     @callback
     def _retry_status_wake(self, udid: str, _now: datetime) -> None:
-        watched = udid in self.client.live_devices or udid in self._streaming
-        if not watched and not self._is_served_locally(udid):
+        busy = (
+            udid in self.client.live_devices
+            or udid in self._streaming
+            or self.is_formatting(udid)
+        )
+        if not busy and not self._is_served_locally(udid):
             self.hass.async_add_executor_job(self.client.wakeup_device, udid)
 
     @callback
@@ -281,6 +458,7 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
     def _ensure_device(self, udid: str) -> DeviceData:
         if udid not in self.devices:
             self.devices[udid] = DeviceData(udid=udid)
+            self.async_create_task(self._async_restore_picture(udid))
             self._schedule_push()
         return self.devices[udid]
 
@@ -304,9 +482,13 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         self.async_set_local_udid(udid)
         self._served_locally = True
         dev = self.devices[udid]
-        dev.online = True
+        dev.online = dev.reachable = True
         # The registration holds a short form (355) of the reported version (3.5.5).
-        dev.firmware = dev.firmware or firmware
+        if firmware and (dev.firmware or "").replace(".", "") != firmware.replace(".", ""):
+            is_short = len(firmware) == 3 and firmware.isdigit()
+            dev.firmware = ".".join(firmware) if is_short else firmware
+        if isinstance(category := raw.get("category"), str):
+            dev.model = category
         dev.mac = mac or dev.mac
         self._schedule_push()
         kind = (wakeup_type or "").upper()
@@ -330,27 +512,36 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         self._ensure_device(udid).online = False
         self._schedule_push()
 
+    @callback
+    def async_set_reachable(self, udid: str, reachable: bool) -> None:
+        """The local server hears the camera, or has lost it."""
+        dev = self._ensure_device(udid)
+        if dev.reachable is not reachable:
+            dev.reachable = reachable
+            self._schedule_push()
+
+    @callback
+    def async_restore(self, udid: str, field: str, value: Any) -> None:
+        """Keep the value from before a restart until the camera reports a new one."""
+        dev = self._ensure_device(udid)
+        if value is not None and getattr(dev, field) is None:
+            setattr(dev, field, value)
+            self._schedule_push()
+
     def _is_served_locally(self, udid: str) -> bool:
         """The local server is the only source of state for the camera it serves."""
         return self._served_locally and udid == self.local_udid
 
     def _schedule_push(self) -> None:
-        """
-        Planifie un rafraîchissement des entités, avec un debounce de 0.5s.
-
-        IMPORTANT : sans ce debounce, un flot de messages `device-heartbeat`
-        rapprochés (observés en rafale de plusieurs par seconde pendant le
-        reverse engineering) déclenchait un `async_set_updated_data()` -- et
-        donc une écriture d'état sur TOUTES les entités -- à chaque message,
-        ce qui pouvait saturer le recorder et le websocket frontend et
-        ralentir toute l'instance HA, pas seulement cette intégration.
-        """
+        """Update the entities shortly: a camera can send several messages a second."""
         if self._refresh_scheduled:
             return
         self._refresh_scheduled = True
 
         def _do_refresh() -> None:
             self._refresh_scheduled = False
+            for dev in self.devices.values():
+                self._update_device(dev)
             self.async_set_updated_data(dict(self.devices))
 
         def _arm() -> None:
@@ -358,6 +549,45 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
                 self._refresh_timer = self.hass.loop.call_later(0.5, _do_refresh)
 
         self.hass.loop.call_soon_threadsafe(_arm)
+
+    @callback
+    def _update_device(self, dev: DeviceData) -> None:
+        """Keep the details of the camera in the device registry."""
+        serial = self.client.serial_number(dev.udid) if self.client else None
+        details = (dev.model, dev.firmware, dev.mac, serial)
+        if not self.config_entry or self._registered.get(dev.udid) == details:
+            return
+        self._registered[dev.udid] = details
+        registry = dr.async_get(self.hass)
+        identifiers = {(DOMAIN, dev.udid)}
+        entry_id = self.config_entry.entry_id
+        known = next(
+            (
+                device
+                for device in dr.async_entries_for_config_entry(registry, entry_id)
+                if identifiers <= device.identifiers
+            ),
+            None,
+        )
+        info: dict[str, Any] = {"model": dev.model or (known and known.model) or DEFAULT_MODEL}
+        if dev.firmware:
+            info["sw_version"] = dev.firmware
+        device = registry.async_get_or_create(
+            config_entry_id=entry_id,
+            identifiers=identifiers,
+            name=device_name(dev.udid),
+            manufacturer=MANUFACTURER,
+            serial_number=serial or (known and known.serial_number) or dev.udid,
+            **info,
+        )
+        if dev.mac and re.fullmatch(r"[0-9A-Fa-f]{12}", re.sub(r"[:-]", "", dev.mac)):
+            connections = {(dr.CONNECTION_NETWORK_MAC, dr.format_mac(dev.mac))}
+            try:
+                registry.async_update_device(
+                    device.id, new_connections=device.connections | connections
+                )
+            except HomeAssistantError:
+                _LOGGER.debug("Another device already has the address of the camera")
 
     def _on_ring(self, udid: str, raw: dict) -> None:
         self._camera_reported(udid)
@@ -391,6 +621,8 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         if previous and (now - previous).total_seconds() < 5:
             return False
         self._last_archive_event[key] = now
+        if listener := self._event_listeners.get(key):
+            listener()
         self.hass.loop.call_soon_threadsafe(
             self.hass.bus.async_fire,
             EVENT_AIWIT,
@@ -412,15 +644,46 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
             self._camera_reported(udid)
             self._on_device_properties(udid, props)
 
+    def _take_motion_level(self, dev: DeviceData, value: Any) -> bool:
+        """Keep a motion level; return whether it is a new one.
+
+        A value that is set has the level in the high byte. A report has the bare level,
+        and its lowest one also stands for the levels below.
+        """
+        try:
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        before = dev.pir_level, dev.pir_reported, dev.motion_delay
+        if value > 0xFF:
+            dev.pir_level = value >> 8
+        else:
+            dev.pir_reported = value
+            lowest = 0 if self._is_served_locally(dev.udid) else 1
+            if value != LOWEST_REPORTED_LEVEL:
+                dev.pir_level = value
+            elif dev.pir_level is None or not lowest <= dev.pir_level <= value:
+                dev.pir_level = 1
+        dev.motion_delay = dev.pir_level or dev.motion_delay
+        return before != (dev.pir_level, dev.pir_reported, dev.motion_delay)
+
+    @staticmethod
+    def _take_storage(dev: DeviceData, data: dict) -> bool:
+        """Keep the state of the SD card; return whether it has changed."""
+        found = _storage_size(data)
+        if found is None or found == (dev.sd_size, dev.sd_free):
+            return False
+        dev.sd_size, dev.sd_free = found
+        return True
+
     def _on_device_info(self, udid: str, info: dict) -> None:
         dev = self._ensure_device(udid)
-        changed = False
+        changed = self._take_storage(dev, info)
         if info.get("battery_percent") is not None and dev.battery != info["battery_percent"]:
             dev.battery = info["battery_percent"]
             changed = True
-        charging = bool(info.get("battery_charging"))
-        if dev.charging != charging:
-            dev.charging = charging
+        if "battery_charging" in info and dev.charging != info["battery_charging"]:
+            dev.charging = info["battery_charging"]
             changed = True
         if "rssi" in info and dev.rssi != info["rssi"]:
             dev.rssi = info["rssi"]
@@ -430,7 +693,9 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
 
     def _on_device_properties(self, udid: str, props: dict) -> None:
         dev = self._ensure_device(udid)
-        changed = False
+        changed = self._take_storage(dev, props)
+        if "nn_sens" in props or "nn_label" in props:
+            self._sent_detection.pop(udid, None)
         if "rssi" in props and dev.rssi != props["rssi"]:
             dev.rssi = props["rssi"]
             changed = True
@@ -444,21 +709,7 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
             dev.mcu_ver = props["mcu_ver"]
             changed = True
         if "PIR" in props:
-            try:
-                pir_level = int(props["PIR"])
-                if dev.pir_level != pir_level:
-                    dev.pir_level = pir_level
-                    changed = True
-            except (TypeError, ValueError, OverflowError):
-                pass
-        if "motion_enable" in props:
-            try:
-                motion_enable = bool(int(props["motion_enable"]))
-                if dev.motion_enable != motion_enable:
-                    dev.motion_enable = motion_enable
-                    changed = True
-            except (TypeError, ValueError, OverflowError):
-                pass
+            changed |= self._take_motion_level(dev, props["PIR"])
         if "nn_sens" in props:
             try:
                 nn_sens = int(props["nn_sens"])
@@ -502,56 +753,42 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         self.client.wakeup_device(udid)
         self.client.request_devices_state()
 
-    def set_pir_level(self, udid: str, level: int) -> None:
-        """Write PIR property via REST (plus fiable que la commande socket)."""
+    async def async_write_properties(self, udid: str, props: dict[str, int]) -> None:
+        """Change properties through the cloud; the camera reports them once it wakes up."""
         try:
-            self.client.update_properties_rest(udid, {"PIR": level})
+            await self.hass.async_add_executor_job(
+                self.client.update_properties_rest, udid, props
+            )
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Aiwit: echec set_pir_level(%s): %s", udid, err)
-        # Follow-up wakeup so the device eventually reports the new value
-        self.client.wakeup_device(udid)
+            _LOGGER.debug("The cloud refused a change: %s", type(err).__name__)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="cloud_write_failed"
+            ) from err
+        await self.hass.async_add_executor_job(self.client.wakeup_device, udid)
 
-    def set_motion_enable(self, udid: str, enabled: bool) -> None:
-        """Write motion_enable property via REST."""
-        try:
-            self.client.update_properties_rest(udid, {"motion_enable": int(enabled)})
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Aiwit: echec set_motion_enable(%s): %s", udid, err)
-        self.client.wakeup_device(udid)
+    async def async_set_human_detection(
+        self, udid: str, *, enabled: bool | None = None, level: int | None = None
+    ) -> None:
+        """Change the human detection or its accuracy; the cloud wants both at once.
 
-    def set_nn_sens(self, udid: str, level: int) -> None:
-        """Write nn_sens (precision humanoide, curseur 15..50) via REST.
-
-        L'app envoie nn_sens ET nn_label dans le meme appel : on fait pareil
-        avec la derniere valeur connue de nn_label.
+        The cloud ignores the change of a secondary account without an error, so the
+        entities show the value that the camera reports.
         """
         dev = self._ensure_device(udid)
-        props: dict[str, Any] = {"nn_sens": level}
-        if dev.nn_label is not None:
-            props["nn_label"] = int(dev.nn_label)
+        known = self._sent_detection.get(udid, (dev.nn_label, dev.nn_sens))
+        enabled = known[0] if enabled is None else enabled
+        level = known[1] if level is None else level
+        props = {}
+        if level is not None:
+            props["nn_sens"] = level
+        if enabled is not None:
+            props["nn_label"] = int(enabled)
+        self._sent_detection[udid] = enabled, level
         try:
-            self.client.update_properties_rest(udid, props)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Aiwit: echec set_nn_sens(%s): %s", udid, err)
-            return
-        dev.nn_sens = level  # optimiste : le device ne repousse la valeur qu'au prochain reveil
-        self._schedule_push()
-        self.client.wakeup_device(udid)
-
-    def set_nn_label(self, udid: str, enabled: bool) -> None:
-        """Write nn_label (detection humaine on/off) via REST."""
-        dev = self._ensure_device(udid)
-        props: dict[str, Any] = {"nn_label": int(enabled)}
-        if dev.nn_sens is not None:
-            props["nn_sens"] = dev.nn_sens
-        try:
-            self.client.update_properties_rest(udid, props)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Aiwit: echec set_nn_label(%s): %s", udid, err)
-            return
-        dev.nn_label = enabled
-        self._schedule_push()
-        self.client.wakeup_device(udid)
+            await self.async_write_properties(udid, props)
+        except HomeAssistantError:
+            self._sent_detection.pop(udid, None)
+            raise
 
     def _on_state(self, udid: str, state: dict) -> None:
         if self._is_served_locally(udid):
@@ -563,11 +800,6 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         elif "state" in state:
             self._streaming.discard(udid)
         dev = self._ensure_device(udid)
-        # "device-heartbeat" arrive très fréquemment (observé en rafale de
-        # plusieurs par seconde) et ne fait quasiment jamais que confirmer
-        # que le device est déjà en ligne -- on ne déclenche un
-        # rafraîchissement que lors d'un vrai changement (offline->online),
-        # sinon chaque heartbeat forcerait une écriture d'état HA inutile.
         was_online = dev.online
         if "state" in state:
             dev.online = True
@@ -582,9 +814,16 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
 
     @callback
     def _on_account_devices(self, udids: list[str]) -> None:
-        """Tell the user which cameras of the entry the account does not have."""
+        """Show the serial numbers, and name the cameras that the account does not have."""
+        self._schedule_push()
         if self.config_entry:
             async_check_account(self.hass, self.config_entry, udids)
+
+    @callback
+    def _on_login_refused(self) -> None:
+        """Ask the user for the password of the account."""
+        if self.config_entry and not self._stopped:
+            self.config_entry.async_start_reauth(self.hass)
 
     def _on_disconnected(self) -> None:
         self._streaming.clear()
@@ -609,10 +848,6 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         key = f"{udid}:{kind}"
         handle = self._ring_unsub if kind == "ring" else self._motion_unsub
 
-        # Tout (annulation de l'ancien timer + planification du nouveau) doit
-        # s'exécuter sur la boucle asyncio de HA : on est appelé depuis le
-        # thread réseau du client, et TimerHandle.cancel() n'est pas garanti
-        # thread-safe si appelé depuis un autre thread.
         def schedule() -> None:
             if self._stopped:
                 return
@@ -624,48 +859,10 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
 
         self.hass.loop.call_soon_threadsafe(schedule)
 
-    def _save_thumbnail_file(
-        self, udid: str, clip_name: str, img: bytes
-    ) -> tuple[str, str | None]:
-        """Write the thumbnail to the configured directory (executor thread).
-
-        Default: <config>/www/aiwit → image_url = /local/aiwit/...
-        Custom absolute path (e.g. /media/.../thumbnails): image_url is None
-        (use image_path with allowlist for notifications).
-
-        Returns (absolute_path, image_url_or_None). Two files: a stable
-        "last" file and one named after the clip.
-        """
-        if self.thumbnail_path:
-            out_dir = Path(self.thumbnail_path)
-        else:
-            out_dir = Path(self.hass.config.path("www", THUMBNAIL_WWW_DIR))
-        out_dir.mkdir(parents=True, exist_ok=True)
-        short = re.sub(r"[^A-Za-z0-9_-]+", "_", udid[-12:])
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(clip_name).stem) or "clip"
-        clip_file = out_dir / f"{short}_{stem}.jpg"
-        last_file = out_dir / f"{short}_last.jpg"
-        for target in (clip_file, last_file):
-            tmp = target.with_suffix(".tmp")
-            tmp.write_bytes(img)
-            tmp.replace(target)  # atomique : pas de lecture d'un fichier a moitie ecrit
-        abs_path = str(last_file)
-        # /local/ URL only when writing under the HA www folder
-        if self.thumbnail_path:
-            url: str | None = None
-        else:
-            url = f"/local/{THUMBNAIL_WWW_DIR}/{last_file.name}"
-        return abs_path, url
-
     def _schedule_thumbnail_fetch(
         self, udid: str, event_time: datetime, event_type: str = "unknown"
     ) -> None:
-        """Fetch the thumbnail matching this event, retrying while cloud lags.
-
-        Quand la vignette est prete : image entity mise a jour, fichier ecrit
-        dans le repertoire configure (defaut www/aiwit) et evenement ``aiwit_thumbnail_ready`` publie. Les
-        automations doivent declencher sur CET evenement (et non sur
-        ``aiwit_event`` / le binary_sensor, qui arrivent ~10-60 s plus tot).
+        """Fetch the thumbnail of an event from the cloud and announce it.
 
         The camera of the full-local mode records nothing in the cloud.
         """
@@ -680,7 +877,7 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
                         self.client.fetch_event_thumbnail_ex, udid, event_time
                     )
                 except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("Aiwit: vignette erreur: %s", err)
+                    _LOGGER.debug("Cannot fetch a thumbnail: %s", type(err).__name__)
                     res = None
                 if res:
                     img, clip_name = res
@@ -688,18 +885,21 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
                     dev.image_bytes = img
                     dev.image_updated = datetime.now(timezone.utc)
                     dev.image_clip = clip_name
+                    dev.image_event = event_type
+                    dev.image_event_time = event_time
+                    dev.image_taken = None
                     path = url = None
                     try:
-                        path, url = await self.hass.async_add_executor_job(
-                            self._save_thumbnail_file, udid, clip_name, img
+                        path, url = await self._pictures.async_save_thumbnail(
+                            udid, clip_name, img
                         )
                         dev.image_path = path
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.warning("Aiwit: ecriture vignette impossible: %s", err)
+                    except OSError as err:
+                        _LOGGER.warning("Cannot write the picture of an event: %s", err)
                     self._schedule_push()
                     announce_key = (udid, clip_name, event_type)
                     if announce_key in self._announced_thumbs:
-                        return  # meme clip deja annonce pour ce type d'event
+                        return
                     self._announced_thumbs.add(announce_key)
                     if len(self._announced_thumbs) > 200:
                         self._announced_thumbs.clear()
@@ -714,24 +914,14 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
                             "image_url": url,
                         },
                     )
-                    _LOGGER.debug(
-                        "Aiwit: vignette %s (event %s %s) prete, tentative %d/%d",
-                        clip_name,
-                        event_type,
-                        event_time.isoformat(),
-                        attempt + 1,
-                        THUMBNAIL_RETRIES,
-                    )
                     return
 
                 if attempt + 1 < THUMBNAIL_RETRIES:
                     await asyncio.sleep(THUMBNAIL_RETRY_DELAY)
 
             _LOGGER.warning(
-                "Aiwit: aucune vignette pour l'event %s/%s (%s) apres %d tentatives",
-                udid,
+                "The cloud has no thumbnail for an event (%s) after %d attempts",
                 event_type,
-                event_time.isoformat(),
                 THUMBNAIL_RETRIES,
             )
 
@@ -740,6 +930,60 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
                 self.async_create_task(_delayed())
 
         self.hass.loop.call_soon_threadsafe(_arm)
+
+    async def _async_restore_picture(self, udid: str) -> None:
+        """Show the picture that the camera had before a restart."""
+        stored = await self._pictures.async_load_latest(udid)
+        dev = self.devices.get(udid)
+        if stored is None or dev is None or dev.image_bytes:
+            return
+        dev.image_bytes = stored.jpeg
+        dev.image_updated = stored.when
+        if stored.kind:
+            dev.image_event = stored.kind
+            dev.image_event_time = stored.when
+        self._schedule_push()
+
+    async def async_event_picture(
+        self, udid: str, kind: str, event_time: datetime, jpeg: bytes
+    ) -> None:
+        """Publish the picture of a ring or motion that the camera sent to us.
+
+        A second picture of the same event replaces the first one without another
+        `aiwit_thumbnail_ready`. The picture of an older event is ignored.
+        """
+        dev = self._ensure_device(udid)
+        if dev.image_event_time and event_time < dev.image_event_time:
+            return
+        replaces = event_time == dev.image_event_time
+        dev.image_bytes = jpeg
+        dev.image_event_time = event_time
+        # Dashboards load a picture again only when the state of its entity changes.
+        dev.image_updated = event_time + timedelta(milliseconds=replaces)
+        dev.image_event = kind
+        dev.image_taken = datetime.now(timezone.utc)
+        self._schedule_push()
+        path = url = None
+        try:
+            path, url = await self._pictures.async_save_event(
+                udid, kind, event_time, jpeg
+            )
+            dev.image_path = path
+        except OSError as err:
+            _LOGGER.warning("Cannot write the picture of an event: %s", err)
+        if replaces:
+            return
+        self.hass.bus.async_fire(
+            EVENT_THUMBNAIL,
+            {
+                "device_udid": udid,
+                "event_type": kind,
+                "timestamp": event_time.isoformat(),
+                "clip_name": None,
+                "image_path": path,
+                "image_url": url,
+            },
+        )
 
     async def _async_fetch_thumbnail(self, udid: str) -> None:
         """Manual thumbnail request without an event timestamp."""
@@ -750,12 +994,13 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
             dev = self._ensure_device(udid)
             dev.image_bytes = img
             dev.image_updated = datetime.now(timezone.utc)
+            dev.image_event = dev.image_event_time = dev.image_taken = None
             self._schedule_push()
         else:
-            _LOGGER.debug("Aiwit: pas de vignette recuperee pour %s", udid)
+            _LOGGER.debug("The cloud has no thumbnail")
 
     async def async_request_thumbnail(self, udid: str) -> None:
-        """Déclenchement manuel (ex: service ou bouton) sans timestamp d'event."""
+        """Fetch the latest thumbnail on request."""
         await self._async_fetch_thumbnail(udid)
 
     async def async_start(self) -> None:
@@ -780,7 +1025,9 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
             task.cancel()
             raise
         if task.cancelled():
-            raise HomeAssistantError("The Aiwit entry was unloaded")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="entry_unloaded"
+            )
         task.result()
 
     async def async_stop(self) -> None:
@@ -788,9 +1035,9 @@ class AiwitCoordinator(DataUpdateCoordinator[dict[str, DeviceData]]):
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        for _, request in self._volume_requests.values():
+        for (_, key), (_, request) in self._property_requests.items():
             if not request.done():
-                request.set_exception(_volume_error("ring_volume_offline"))
+                request.set_exception(_property_error(key, "offline"))
         for cancels in self._status_retries.values():
             for cancel in cancels:
                 cancel()

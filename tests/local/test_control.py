@@ -1,13 +1,15 @@
 import asyncio
 import json
+import re
 import socket
 import struct
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from datetime import datetime, timezone
-from local import control
-from local.control import ControlServer, JsonSplitter, ServerConfig
+from local import clients, control
+from local.oss import OSS_INFO, OSS_PK
+from local.control import ControlServer, JsonSplitter, ServerConfig, media_key
 
 UID = "EKDB_00000000-0000-0000-0000-000000000000"
 OTHER_UID = "EKDB_11111111-1111-1111-1111-111111111111"
@@ -78,25 +80,26 @@ class Datagrams(asyncio.DatagramProtocol):
 
 
 class Env:
-    def __init__(self, **options):
-        ports = free_ports(5)
+    def __init__(self, uploads=False, **options):
+        ports = free_ports(6)
         self.config = ServerConfig(
             advertise_ip=IP,
-            pk=PK,
             http_port=ports[0],
             cmd_port=ports[1],
             udp_port=ports[2],
-            stun_port=ports[3],
+            p2p_port=ports[3],
+            stun_port=ports[5],
             p2p_enc_port=ports[4],
             video_port=40001,
             audio_port=40002,
             speak_port=40003,
         )
-        self.hellos, self.properties, self.gone = [], [], []
+        self.hellos, self.properties, self.gone, self.keys = [], [], [], []
         self.server = ControlServer(
             self.config,
             **{
                 "on_hello": self.hellos.append,
+                "on_key": self.keys.append,
                 "on_properties": lambda uid, values: self.properties.append(
                     (uid, values)
                 ),
@@ -105,6 +108,7 @@ class Env:
                 **options,
             },
         )
+        self.server.uploads = uploads
         self.transports = []
 
     async def __aenter__(self):
@@ -179,11 +183,40 @@ async def test_device_check_points_everything_at_us():
         assert content["cmd_servers"][0]["udp_port"] == config.udp_port
         assert content["udp_servers"] == [{"ip": IP, "port": config.udp_port}]
         assert content["stun_servers"] == [{"ip": IP, "port": config.stun_port}]
-        assert content["p2p_servers"] == [{"ip": IP, "port": config.stun_port}]
+        assert [s["port"] for s in content["p2p_servers"]] == [config.p2p_port]
         assert content["p2p_encrypt_servers"][0]["port"] == config.p2p_enc_port
-        assert not any(v for k, v in content.items() if "encryption" in k)
         for key in ("oss_setting", "oss_setting_v2"):
             assert content[key]["endpoint"].endswith(".invalid")
+
+
+@pytest.mark.asyncio
+async def test_event_pictures_hand_the_camera_a_working_storage():
+    async with Env(uploads=True) as env:
+        (reply,) = await env.http(get(f"/device_check/{UID}"))
+        content = reply["content"]
+        for key in ("oss_setting", "oss_setting_v2"):
+            assert content[key]["bucket"] == "britain"
+            assert content[key]["endpoint"] == "http://oss-eu-west-1.aliyuncs.com"
+        session, *_ = await (await env.cmd()).register()
+        assert session["oss_info"] == OSS_INFO
+
+
+def test_storage_credentials_have_the_shape_of_the_vendor():
+    assert re.fullmatch(r"STS\.[A-Za-z0-9]{25}", OSS_INFO["access_key_id"])
+    assert re.fullmatch(r"[A-Za-z0-9+/]{44}", OSS_INFO["access_key_secret"])
+    assert re.fullmatch(r"CAIS[A-Za-z0-9+/]{608}AA==", OSS_INFO["security_token"])
+    assert re.fullmatch(r"[A-Za-z0-9]{16}", OSS_PK)
+
+
+@pytest.mark.asyncio
+async def test_stun_server_stays_silent():
+    async with Env() as env:
+        await (await env.cmd()).register()
+        transport, peer = await env.udp(env.config.stun_port)
+        body = json.dumps({"cmd": "login", "udid": UID}).encode()
+        transport.sendto(b"\x80\x62\0\0" + bytes(8) + body)
+        with pytest.raises(TimeoutError):
+            await peer.recv(0.1)
 
 
 @pytest.mark.asyncio
@@ -203,14 +236,14 @@ async def test_register_without_newline_gets_session_then_trigger():
         camera = await env.cmd()
         session, viewer, status = await camera.register()
         assert session["what"] == 131090
-        assert (session["ip"], session["pk"]) == (IP, PK)
+        assert (session["ip"], session["pk"]) == (IP, media_key(UID))
+        assert env.keys == [media_key(UID).encode()]
         assert [session[k] for k in ("video_port", "audio_port", "speak_port")] == [
             40001,
             40002,
             40003,
         ]
-        assert session["oss_info"]["endpoint"].endswith(".invalid")
-        assert len(session["oss_pk"]) == 16
+        assert (session["oss_info"], session["oss_pk"]) == (OSS_INFO, OSS_PK)
         assert {d["ip"] for d in session["web_domain"]} == {IP}
         assert viewer == {"peer": UID, "uid": UID, "what": 131093}
         assert status == {"sn": 2, "username": "", "what": 131087}
@@ -420,7 +453,8 @@ async def test_oversized_batch_or_message_drops_the_client(data):
 
 @pytest.mark.asyncio
 async def test_clients_outside_the_local_network_get_nothing(monkeypatch):
-    monkeypatch.setattr(control, "is_local_client", lambda host: False)
+    for module in (clients, control):
+        monkeypatch.setattr(module, "is_local_client", lambda host: False)
     async with Env() as env:
         camera = await env.cmd()
         with pytest.raises((AssertionError, ConnectionError)):
@@ -513,6 +547,38 @@ async def test_first_keepalive_of_an_unregistered_camera_wakes_it_once(fast_burs
         await asyncio.sleep(0.2)
         transport.sendto(keepalive(7))
         assert await drain(peer) == [keepalive(7)]
+
+
+@pytest.mark.asyncio
+async def test_known_camera_is_left_asleep_after_a_start(fast_burst, monkeypatch):
+    async with Env(expected_uid=UID) as env:
+        transport, peer = await env.udp(env.config.udp_port)
+        transport.sendto(keepalive(7))
+        assert await drain(peer) == [keepalive(7)]
+        assert env.server.is_camera_heard
+        monkeypatch.setattr(control, "_CAMERA_SILENCE", 0.0)
+        assert not env.server.is_camera_heard
+        env.server.request_wake()
+        assert wakes(await drain(peer)) == [(7, 1), (7, 2), (7, 3), (7, 4)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uid", ["", "short", "../../../etc/passwd", "a" * 65, "<b>camera</b>"])
+async def test_malformed_uid_is_refused(uid, caplog):
+    async with Env() as env:
+        camera = await env.cmd()
+        camera.send({**REGISTER, "uid": uid})
+        assert await asyncio.wait_for(camera.reader.read(), 2) == b""
+        assert env.hellos == []
+    assert len(uid) < 9 or uid not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_connections_of_one_host_are_limited():
+    async with Env() as env:
+        cameras = [await env.cmd() for _ in range(9)]
+        assert await asyncio.wait_for(cameras[-1].reader.read(), 2) == b""
+        assert len(await cameras[0].register()) == 3
 
 
 @pytest.mark.asyncio
@@ -759,7 +825,7 @@ def stun(message):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["stun_port", "p2p_enc_port"])
+@pytest.mark.parametrize("name", ["p2p_port", "p2p_enc_port"])
 async def test_stun_login_handshake_and_heartbeat(name):
     async with Env() as env:
         port = getattr(env.config, name)
@@ -797,8 +863,8 @@ async def test_stun_login_handshake_and_heartbeat(name):
 async def test_stun_answers_only_the_registered_camera():
     login = stun({"cmd": "login", "udid": UID})
     async with Env() as env:
-        transport, peer = await env.udp(env.config.stun_port)
-        foreign, stranger = await env.udp(env.config.stun_port, "127.0.0.2")
+        transport, peer = await env.udp(env.config.p2p_port)
+        foreign, stranger = await env.udp(env.config.p2p_port, "127.0.0.2")
         transport.sendto(login)
         assert await drain(peer) == []
         await (await env.cmd()).register()
@@ -825,13 +891,16 @@ async def test_stop_closes_live_connections():
         camera = await env.cmd()
         await camera.register()
         await asyncio.wait_for(env.server.stop(), 2)
-        assert await asyncio.wait_for(camera.reader.read(), 2) == b""
+        assert json.loads(await asyncio.wait_for(camera.reader.read(), 2)) == {
+            "what": 131081
+        }
         assert env.gone == [UID]
 
 
-def test_config_and_hello_hide_secrets():
-    config = ServerConfig(advertise_ip=IP, pk=PK)
-    assert PK not in repr(config)
+def test_media_key_is_fixed_for_a_camera():
+    key = media_key(UID)
+    assert re.fullmatch(r"[A-Za-z0-9]{16}", key)
+    assert media_key(UID) == key != media_key(OTHER_UID)
 
 
 def test_splitter_handles_braces_in_strings_and_recovers_from_broken_lines():
@@ -848,12 +917,13 @@ async def test_ring_volume_is_sent_and_its_echo_reported():
     results = []
     async with Env(on_property_set=lambda *args: results.append(args)) as env:
         with pytest.raises(ConnectionError):
-            env.server.set_ring_volume(40)
+            env.server.set_property("ring_volume", 40)
         camera = await env.cmd()
         session, *_ = await camera.register()
         assert {"category": "ring_volume", "value": 55} in session["properties"]
+        assert {"category": "PIR", "value": 256} in session["properties"]
 
-        env.server.set_ring_volume(40)
+        env.server.set_property("ring_volume", 40)
         request = await camera.recv()
         assert request == {
             "properties": [{"category": "ring_volume", "value": 40}],
@@ -868,5 +938,50 @@ async def test_ring_volume_is_sent_and_its_echo_reported():
         ]
 
         env.server.ring_volume = 40
+        env.server.motion_level = 0
         session, *_ = await (await env.cmd()).register()
         assert {"category": "ring_volume", "value": 40} in session["properties"]
+        assert {"category": "PIR", "value": 0} in session["properties"]
+
+
+@pytest.mark.asyncio
+async def test_card_is_formatted_only_by_an_awake_camera():
+    answers = []
+    async with Env(on_card_formatted=lambda *args: answers.append(args)) as env:
+        with pytest.raises(ConnectionError):
+            env.server.format_card()
+        camera = await env.cmd()
+        await camera.register()
+        env.server.format_card()
+        assert await camera.recv() == {"uid": "hasslocal", "what": 131097}
+        answer = {
+            "what": 131097,
+            "info": {"tf_volume": 7385, "tf_free_space": 7385},
+            "uid": UID,
+            "err_no": 0,
+            "ret": 0,
+        }
+        camera.send(answer)
+        await until(lambda: answers)
+        assert answers == [(UID, answer)]
+        env.server.end_session()
+        with pytest.raises(ConnectionError):
+            env.server.format_card()
+
+
+@pytest.mark.asyncio
+async def test_session_without_video_has_no_ports_and_no_key():
+    async with Env() as env:
+        env.server.streams = False
+        session, *_ = await (await env.cmd()).register(wakeup_type="WIFI")
+        ports = [session[key] for key in ("video_port", "audio_port", "speak_port")]
+        assert (ports, session["pk"]) == ([0, 0, 0], "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wakeup_type", ["RING", "PIR"])
+async def test_visit_gets_ports_while_a_wake_without_video_is_pending(wakeup_type):
+    async with Env() as env:
+        env.server.streams = False
+        session, *_ = await (await env.cmd()).register(wakeup_type=wakeup_type)
+        assert (session["video_port"], len(session["pk"])) == (40001, 16)

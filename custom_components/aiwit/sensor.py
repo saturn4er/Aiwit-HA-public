@@ -1,262 +1,160 @@
-"""Sensors: battery, RSSI, online."""
+"""Sensors: battery, Wi-Fi, firmware, human detection and SD card."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
-    SensorEntity,
+    SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, EntityCategory
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.const import (
+    PERCENTAGE,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    EntityCategory,
+    UnitOfInformation,
+)
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, SENSOR_BATTERY, SENSOR_ONLINE, SENSOR_RSSI, nn_sens_label
-from .coordinator import AiwitCoordinator, DeviceData
+from .const import nn_sens_level
+from .coordinator import AiwitConfigEntry, AiwitCoordinator, DeviceData
+from .entity import AiwitEntity, async_add_per_camera
+
+
+@dataclass(frozen=True, kw_only=True)
+class AiwitSensorDescription(SensorEntityDescription):
+    """A sensor and where its value comes from."""
+
+    value: Callable[[DeviceData], int | str | None]
+    attributes: Callable[[DeviceData], dict[str, Any]] | None = None
+    # The field of DeviceData that keeps its last value over a restart: a sleeping camera
+    # reports only when it wakes up.
+    restore: str | None = None
+
+
+def _firmware_attributes(dev: DeviceData) -> dict[str, Any]:
+    found = {"mcu_ver": dev.mcu_ver, "mac": dev.mac, "led_mode": dev.led_mode}
+    return {key: value for key, value in found.items() if value is not None}
+
+
+SENSORS = (
+    AiwitSensorDescription(
+        key="battery",
+        device_class=SensorDeviceClass.BATTERY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        value=lambda dev: dev.battery,
+        restore="battery",
+    ),
+    AiwitSensorDescription(
+        key="rssi",
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda dev: dev.rssi,
+        restore="rssi",
+    ),
+    AiwitSensorDescription(
+        key="ssid",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda dev: dev.ssid,
+        restore="ssid",
+    ),
+    AiwitSensorDescription(
+        key="nn_sens_level",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.MEASUREMENT,
+        value=lambda dev: dev.nn_sens,
+        attributes=lambda dev: {
+            "label": nn_sens_level(dev.nn_sens) or "unknown",
+            "human_detection": dev.nn_label,
+        },
+    ),
+    AiwitSensorDescription(
+        key="firmware",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda dev: dev.firmware,
+        attributes=_firmware_attributes,
+        restore="firmware",
+    ),
+    AiwitSensorDescription(
+        key="mcu_version",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value=lambda dev: dev.mcu_ver,
+        restore="mcu_ver",
+    ),
+    AiwitSensorDescription(
+        key="sd_size",
+        device_class=SensorDeviceClass.DATA_SIZE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfInformation.MEBIBYTES,
+        suggested_unit_of_measurement=UnitOfInformation.GIBIBYTES,
+        suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda dev: dev.sd_size,
+        restore="sd_size",
+    ),
+    AiwitSensorDescription(
+        key="sd_free",
+        device_class=SensorDeviceClass.DATA_SIZE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfInformation.MEBIBYTES,
+        suggested_unit_of_measurement=UnitOfInformation.GIBIBYTES,
+        suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda dev: dev.sd_free,
+        restore="sd_free",
+    ),
+)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: AiwitCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    known: set[str] = set()
-
-    @callback
-    def _add_for_devices() -> None:
-        new = []
-        for udid in coordinator.devices:
-            if udid in known:
-                continue
-            known.add(udid)
-            new.append(AiwitBatterySensor(coordinator, entry, udid))
-            new.append(AiwitRssiSensor(coordinator, entry, udid))
-            new.append(AiwitOnlineSensor(coordinator, entry, udid))
-            new.append(AiwitSsidSensor(coordinator, entry, udid))
-            new.append(AiwitPirLevelSensor(coordinator, entry, udid))
-            new.append(AiwitHumanoidLevelSensor(coordinator, entry, udid))
-            new.append(AiwitRingVolumeSensor(coordinator, entry, udid))
-            new.append(AiwitFirmwareSensor(coordinator, entry, udid))
-        if new:
-            async_add_entities(new)
-
-    entry.async_on_unload(coordinator.async_add_listener(_add_for_devices))
-    _add_for_devices()
+    coordinator = entry.runtime_data.coordinator
+    async_add_per_camera(
+        entry,
+        async_add_entities,
+        lambda udid: [
+            AiwitSensor(coordinator, udid, description) for description in SENSORS
+        ],
+    )
 
 
-class AiwitBaseSensor(CoordinatorEntity[AiwitCoordinator], SensorEntity):
-    _attr_has_entity_name = True
+class AiwitSensor(AiwitEntity, RestoreSensor):
+    """A value that the camera reported."""
+
+    entity_description: AiwitSensorDescription
 
     def __init__(
         self,
         coordinator: AiwitCoordinator,
-        entry: ConfigEntry,
         udid: str,
-        key: str,
+        description: AiwitSensorDescription,
     ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
-        self._attr_unique_id = f"{udid}_{key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
+        super().__init__(coordinator, udid, description.key)
+        self.entity_description = description
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        field = self.entity_description.restore
+        if field and (last := await self.async_get_last_sensor_data()):
+            self.coordinator.async_restore(self._udid, field, last.native_value)
 
     @property
-    def _dev(self) -> DeviceData | None:
-        return self.coordinator.devices.get(self._udid)
-
-
-class AiwitBatterySensor(AiwitBaseSensor):
-    _attr_name = "Battery"
-    _attr_device_class = SensorDeviceClass.BATTERY
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = PERCENTAGE
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, SENSOR_BATTERY)
+    def native_value(self) -> int | str | None:
+        return self.entity_description.value(self._dev)
 
     @property
-    def native_value(self) -> int | None:
-        dev = self._dev
-        return dev.battery if dev else None
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        dev = self._dev
-        if not dev:
-            return {}
-        return {"charging": dev.charging}
-
-
-class AiwitRssiSensor(AiwitBaseSensor):
-    _attr_name = "Wi‑Fi signal"
-    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    # Chaîne littérale plutôt qu'une constante importée : HA valide ce
-    # device_class contre "dB"/"dBm" en tant que valeurs, et les constantes
-    # dédiées aux unités de signal ont une histoire mouvementée selon les
-    # versions (mieux vaut ne pas en dépendre).
-    _attr_native_unit_of_measurement = "dBm"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, SENSOR_RSSI)
-
-    @property
-    def native_value(self) -> int | None:
-        dev = self._dev
-        return dev.rssi if dev else None
-
-
-class AiwitOnlineSensor(AiwitBaseSensor):
-    _attr_name = "Connection"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:lan-connect"
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, SENSOR_ONLINE)
-
-    @property
-    def native_value(self) -> str:
-        dev = self._dev
-        return "online" if (dev and dev.online) else "offline"
-
-
-class AiwitSsidSensor(AiwitBaseSensor):
-    _attr_name = "SSID"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:wifi"
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, "ssid")
-
-    @property
-    def native_value(self) -> str | None:
-        dev = self._dev
-        return dev.ssid if dev else None
-
-
-class AiwitPirLevelSensor(AiwitBaseSensor):
-    """Raw PIR property value (read-only mirror of the select).
-
-    Calibré empiriquement (2026-09-16) : 10=Faible, 5=Standard, 1=Haut.
-    On garde la valeur numérique brute comme state (utile pour
-    historique/graphiques), et on ajoute le libellé lisible en attribut.
-    """
-
-    _attr_name = "PIR level"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:motion-sensor"
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    _LABELS = {10: "Faible", 5: "Standard", 1: "Haut"}
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, "pir_level")
-
-    @property
-    def native_value(self) -> int | None:
-        dev = self._dev
-        return dev.pir_level if dev else None
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        dev = self._dev
-        level = dev.pir_level if dev else None
-        return {"label": self._LABELS.get(level, "inconnu")}
-
-
-class AiwitHumanoidLevelSensor(AiwitBaseSensor):
-    """Raw nn_sens property value (read-only mirror of the select).
-
-    Curseur 15..50 ; zones : <27 Faible, 27-38 Standard, >=39 Haut (cf. const.py).
-    """
-
-    _attr_name = "Humanoid detection level"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:human-greeting-variant"
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, "nn_sens_level")
-
-    @property
-    def native_value(self) -> int | None:
-        dev = self._dev
-        return dev.nn_sens if dev else None
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        dev = self._dev
-        level = dev.nn_sens if dev else None
-        return {
-            "label": nn_sens_label(level) or "inconnu",
-            "human_detection": dev.nn_label if dev else None,
-        }
-
-
-class AiwitRingVolumeSensor(AiwitBaseSensor):
-    _attr_name = "Ring volume"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:volume-high"
-    _attr_native_unit_of_measurement = PERCENTAGE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, "ring_volume")
-
-    @property
-    def native_value(self) -> int | None:
-        dev = self._dev
-        return dev.ring_volume if dev else None
-
-
-class AiwitFirmwareSensor(AiwitBaseSensor):
-    _attr_name = "Firmware"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:chip"
-
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator, entry, udid, "firmware")
-
-    @property
-    def native_value(self) -> str | None:
-        dev = self._dev
-        return dev.firmware if dev else None
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        dev = self._dev
-        if not dev:
-            return {}
-        attrs = {}
-        if dev.mcu_ver:
-            attrs["mcu_ver"] = dev.mcu_ver
-        if dev.mac:
-            attrs["mac"] = dev.mac
-        if dev.led_mode is not None:
-            attrs["led_mode"] = dev.led_mode
-        return attrs
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        attributes = self.entity_description.attributes
+        return attributes(self._dev) if attributes else None

@@ -1,63 +1,45 @@
-"""Buttons: Refresh (wakeup device)."""
+"""Buttons: wake the camera for a report, fetch the latest picture, format the SD card."""
 
 from __future__ import annotations
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
 from homeassistant.const import EntityCategory
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import AiwitCoordinator
+from .coordinator import AiwitConfigEntry, AiwitCoordinator
+from .entity import AiwitEntity, async_add_per_camera
+from .local.manager import LocalServer
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AiwitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: AiwitCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    known: set[str] = set()
+    data = entry.runtime_data
+    coordinator = data.coordinator
 
-    @callback
-    def _add_for_devices() -> None:
-        new = []
-        for udid in coordinator.devices:
-            if udid in known:
-                continue
-            known.add(udid)
-            new.append(AiwitRefreshButton(coordinator, entry, udid))
-            new.append(AiwitTestImageButton(coordinator, entry, udid))
-        if new:
-            async_add_entities(new)
+    def _create(udid: str) -> list[AiwitEntity]:
+        local = data.local if udid == coordinator.local_udid else None
+        entities: list[AiwitEntity] = [AiwitFormatCardButton(coordinator, udid, local)]
+        if data.local is None:
+            entities += [
+                AiwitRefreshButton(coordinator, udid),
+                AiwitTestImageButton(coordinator, udid),
+            ]
+        return entities
 
-    entry.async_on_unload(coordinator.async_add_listener(_add_for_devices))
-    _add_for_devices()
+    async_add_per_camera(entry, async_add_entities, _create)
 
 
-class AiwitRefreshButton(CoordinatorEntity[AiwitCoordinator], ButtonEntity):
-    """Wake the doorbell so it pushes battery / RSSI / properties."""
+class AiwitRefreshButton(AiwitEntity, ButtonEntity):
+    """Wakes the doorbell so that it reports its battery, Wi-Fi and settings."""
 
-    _attr_has_entity_name = True
-    _attr_name = "Refresh"
-    _attr_icon = "mdi:refresh"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
-        self._attr_unique_id = f"{udid}_refresh"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
+    def __init__(self, coordinator: AiwitCoordinator, udid: str) -> None:
+        super().__init__(coordinator, udid, "refresh")
 
     async def async_press(self) -> None:
         await self.hass.async_add_executor_job(
@@ -65,32 +47,34 @@ class AiwitRefreshButton(CoordinatorEntity[AiwitCoordinator], ButtonEntity):
         )
 
 
-class AiwitTestImageButton(CoordinatorEntity[AiwitCoordinator], ButtonEntity):
-    """
-    Déclenche immédiatement une tentative de récupération de vignette
-    (sans attendre un event ring/PIR réel ni le délai de 18s) -- pratique
-    pour diagnostiquer la fonctionnalité image sans devoir physiquement
-    déclencher la sonnette à chaque essai. Active les logs debug
-    (custom_components.aiwit: debug) pour voir le détail de la tentative.
-    """
+class AiwitTestImageButton(AiwitEntity, ButtonEntity):
+    """Fetches the latest thumbnail at once, without an event."""
 
-    _attr_has_entity_name = True
-    _attr_name = "Test image fetch"
-    _attr_icon = "mdi:image-search"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
 
-    def __init__(
-        self, coordinator: AiwitCoordinator, entry: ConfigEntry, udid: str
-    ) -> None:
-        super().__init__(coordinator)
-        self._udid = udid
-        self._attr_unique_id = f"{udid}_test_image"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, udid)},
-            name=f"Aiwit {udid[-8:]}",
-            manufacturer="Aiwit",
-            model="Doorbell",
-        )
+    def __init__(self, coordinator: AiwitCoordinator, udid: str) -> None:
+        super().__init__(coordinator, udid, "test_image")
 
     async def async_press(self) -> None:
         await self.coordinator.async_request_thumbnail(self._udid)
+
+
+class AiwitFormatCardButton(AiwitEntity, ButtonEntity):
+    """Erases the SD card in the camera."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(
+        self, coordinator: AiwitCoordinator, udid: str, local: LocalServer | None
+    ) -> None:
+        super().__init__(coordinator, udid, "format_sd_card")
+        self._local = local
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_run(
+            self._local.async_format_card()
+            if self._local
+            else self.coordinator.async_format_card_through_cloud(self._udid)
+        )

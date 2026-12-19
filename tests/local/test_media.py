@@ -8,7 +8,7 @@ import pytest_asyncio
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from local import media as media_module
-from local.media import KcpReceiver, MediaReceiver, RecordDecoder, VideoTimeline
+from local.media import AudioPacket, KcpReceiver, MediaReceiver, RecordDecoder, VideoTimeline
 
 PK = b"0123456789abcdef"
 CONV = 0x444D04FE
@@ -25,11 +25,20 @@ def push(sn, body, ts=0, frg=0, conv=CONV):
     return SEGMENT.pack(conv, 81, frg, 64, ts, sn, 0, len(body)) + body
 
 
-def record(ts, payload, seq=0, pk=PK, length=None, pad=b"\0"):
+AAC = b"\x21\x10" + b"\x05" * 50
+
+
+def adts(data=AAC, head=0xFFF16C40, blocks=0):
+    size = len(data) + 7
+    header = head << 24 | size << 13 | 0x7FF << 2 | blocks
+    return header.to_bytes(7, "big") + data
+
+
+def record(ts, payload, seq=0, pk=PK, length=None, pad=b"\0", mark=0xE0):
     plain = payload + pad * (-len(payload) % 16)
     encryptor = Cipher(algorithms.AES(pk), modes.CBC(pk)).encryptor()
     body = encryptor.update(plain) + encryptor.finalize()
-    header = struct.pack(">BBHI", 0x80, 0xE0, seq & 0xFFFF, ts)
+    header = struct.pack(">BBHI", 0x80, mark, seq & 0xFFFF, ts)
     return header + struct.pack("<I", len(payload) if length is None else length) + body
 
 
@@ -236,6 +245,23 @@ def test_segment_outside_window_is_not_acked():
     assert kcp.feed(push(0xFFFFFFF0, b"x"), 0) == (b"", [])
 
 
+@pytest.mark.asyncio
+async def test_key_arrives_with_the_session(receiver, caplog):
+    source = KcpReceiver()
+    receiver.set_key(b"fedcba9876543210")
+    bodies = [record(0, STAP), record(0, IDR, 1)]
+    for body in bodies:
+        receiver._handle_video(source, body, False, 0.0)
+    assert receiver.packets == []
+    assert caplog.text.count("cannot be decrypted") == 1
+    receiver.set_key(PK)
+    for body in bodies:
+        receiver._handle_video(source, body, False, 0.0)
+    assert receiver.packets
+    assert PK.decode() not in caplog.text
+
+
+
 @pytest.mark.parametrize("tail", [b"", b"\0", b"\0" * 5])
 def test_payload_keeps_trailing_zeros(tail):
     payload = b"\x41\x9a\x01" + tail
@@ -263,6 +289,83 @@ def test_payload_filling_the_last_block():
 )
 def test_invalid_records_are_rejected(data):
     assert RecordDecoder(PK).decode(data) is None
+
+
+@pytest.mark.parametrize("tail", [b"", b"\0" * 5])
+def test_audio_record(tail):
+    data = record(826, adts(AAC + tail), mark=0xE1)
+    assert RecordDecoder(PK).decode_audio(data) == (826, AAC + tail)
+    assert RecordDecoder(PK).decode(data) is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        record(1, adts()),
+        record(1, adts(), mark=0xE1, pk=b"fedcba9876543210"),
+        record(1, adts()[:-1], mark=0xE1),
+        record(1, adts(b""), mark=0xE1),
+        record(1, adts(head=0xFFF06C40), mark=0xE1),  # CRC
+        record(1, adts(head=0xFFF12C40), mark=0xE1),  # not LC
+        record(1, adts(head=0xFFF16040), mark=0xE1),  # 16 kHz
+        record(1, adts(head=0xFFF16C80), mark=0xE1),  # stereo
+        record(1, adts(blocks=1), mark=0xE1),
+        record(1, b"\xff\xf1", mark=0xE1),
+    ],
+)
+def test_invalid_audio_records_are_rejected(data):
+    assert RecordDecoder(PK).decode_audio(data) is None
+
+
+def audio_stamp(timeline, timestamp_ms):
+    packet = timeline.place_audio(timestamp_ms, AAC)
+    return packet and packet.timestamp
+
+
+def test_audio_is_aligned_with_the_video():
+    timeline = VideoTimeline()
+    assert audio_stamp(timeline, 698) is None
+    timeline.push(804, IDR, 0.0)
+    assert audio_stamp(timeline, 698) is None
+    assert timeline.place_audio(826, AAC) == AudioPacket(AAC, 22 * 90)
+    assert audio_stamp(timeline, 826) is None
+    assert audio_stamp(timeline, 954) == 150 * 90
+    assert timeline.push(954, SLICE, 0.15)[0].timestamp == 150 * 90
+
+
+def test_audio_goes_on_while_the_video_waits_for_a_keyframe():
+    timeline = VideoTimeline()
+    timeline.push(0, IDR, 0.0)
+    timeline.resync()
+    for ms in range(1000, 20_000, 1000):
+        assert timeline.push(ms, SLICE, ms / 1000) == []
+        assert audio_stamp(timeline, ms + 50) == (ms + 50) * 90
+    assert timeline.push(20_000, IDR, 20.0)[0].timestamp == 20_000 * 90
+
+
+def test_audio_follows_the_video_into_a_new_session():
+    timeline = VideoTimeline()
+    timeline.push(804, IDR, 0.0)
+    last = timeline.push(9000, SLICE, 8.196)[0].timestamp
+    assert audio_stamp(timeline, 9050) == last + 50 * 90
+    assert audio_stamp(timeline, 698) is None
+    timeline.restart()
+    assert audio_stamp(timeline, 826) is None
+    first = timeline.push(804, IDR, 18.196)[0].timestamp
+    assert first - last == 10_000 * 90
+    assert audio_stamp(timeline, 9178) is None
+    assert audio_stamp(timeline, 826) == first + 22 * 90
+
+
+def test_audio_follows_a_jump_of_the_clock():
+    timeline = VideoTimeline()
+    timeline.push(0, IDR, 0.0)
+    timeline.resync()
+    assert timeline.push(60_000, SLICE, 1.0) == []
+    assert audio_stamp(timeline, 60_010) is None
+    first = timeline.push(60_067, IDR, 1.0)[0].timestamp
+    assert first == 1000 * 90
+    assert audio_stamp(timeline, 60_100) == first + 33 * 90
 
 
 def test_pk_must_be_16_bytes():
@@ -419,6 +522,33 @@ async def test_audio_is_acknowledged(receiver):
 
 
 @pytest.mark.asyncio
+async def test_audio_and_video_are_delivered_on_one_timeline():
+    packets, sounds = [], []
+    media = MediaReceiver(
+        pk=PK,
+        on_video=packets.append,
+        on_audio=sounds.append,
+        host="127.0.0.1",
+        video_port=0,
+        audio_port=0,
+        speak_port=0,
+    )
+    await media.start()
+    for start in (6236, 800):
+        video = await connect(media.ports[0], Sender(session_bodies(10, start)))
+        await video.run()
+        bodies = [record(start + i * 128, adts(), i, mark=0xE1) for i in range(5)]
+        audio = await connect(media.ports[1], Sender([*bodies, b"noise"], loss=0.2))
+        await audio.run()
+    await media.stop()
+    assert [p.payload for p in sounds] == [AAC] * 10
+    starts = [p.timestamp for p in packets if p.payload == IDR]
+    assert [p.timestamp for p in sounds] == [
+        start + i * 128 * 90 for start in starts for i in range(5)
+    ]
+
+
+@pytest.mark.asyncio
 async def test_sessions_from_one_and_from_another_port(receiver):
     video = receiver.ports[0]
     first = await connect(video, Sender(session_bodies(5), clock=8000))
@@ -491,3 +621,88 @@ async def test_busy_port_raises_and_releases_the_others(receiver):
     with pytest.raises(OSError):
         await media.start()
     assert media.ports == ()
+
+
+@pytest.mark.asyncio
+async def test_invalid_records_between_valid_ones_are_reported_once(receiver, caplog):
+    source = KcpReceiver()
+    receiver.set_key(PK)
+    for number in range(3):
+        receiver._handle_video(source, b"bad", False, 0.0)
+        receiver._handle_video(source, record(number, IDR, number), False, 0.0)
+    assert caplog.text.count("cannot be decrypted") == 1
+
+
+@pytest.mark.parametrize("kind", [97, 101, 102, 103, 105, 107])
+@pytest.mark.asyncio
+async def test_unsupported_sound_is_reported_once(receiver, caplog, kind):
+    source = KcpReceiver()
+    receiver._on_audio = lambda packet: None
+    receiver.set_key(PK)
+    unknown = bytearray(record(0, b"G.711 sound"))
+    unknown[1] = kind
+    receiver._handle_audio(source, bytes(unknown), False, 0.0)
+    assert "unsupported format" not in caplog.text
+    receiver._handle_video(source, record(0, IDR), False, 0.0)
+    for _ in range(3):
+        receiver._handle_audio(source, b"noise", False, 0.0)
+        receiver._handle_audio(source, bytes(unknown), False, 0.0)
+    assert caplog.text.count("unsupported format") == 1
+    assert f"payload type {kind})" in caplog.text
+
+
+def test_only_other_audio_is_unknown():
+    decoder = RecordDecoder(PK)
+    assert decoder.unknown_audio_type(record(0, adts(), mark=0xE1)) is None
+    assert decoder.unknown_audio_type(record(0, b"text", mark=0x80 | 95)) is None
+    assert decoder.unknown_audio_type(record(0, b"damaged", mark=101, length=90)) is None
+    assert decoder.unknown_audio_type(b"") is None
+
+
+@pytest.fixture
+def sounds(receiver):
+    """Timestamps of the sound, with a short first session that has some."""
+    found = []
+    receiver._on_audio = lambda packet: found.append(packet.timestamp // 90)
+    receiver.set_key(PK)
+    return found
+
+
+def hear(receiver, source, start, count, now):
+    for number in range(count):
+        data = record(start + number * 128, adts(), mark=0xE1)
+        receiver._handle_audio(source, data, False, now)
+
+
+def test_late_sound_of_the_previous_session_is_dropped(receiver, sounds):
+    old, new = KcpReceiver(), KcpReceiver()
+    receiver._handle_video(KcpReceiver(), record(804, IDR), False, 100.0)
+    hear(receiver, old, 826, 1, 100.0)
+    receiver._handle_video(KcpReceiver(), record(804, IDR), False, 110.0)
+    hear(receiver, old, 3700, 1, 110.1)
+    hear(receiver, new, 826, 5, 110.2)
+    hear(receiver, old, 3700, 1, 110.3)
+    assert sounds == [22, *(10_022 + i * 128 for i in range(5))]
+
+
+def test_sound_can_change_its_connection_after_a_silence(receiver, sounds):
+    first, second = KcpReceiver(), KcpReceiver()
+    video = KcpReceiver()
+    receiver._handle_video(video, record(800, IDR), False, 100.0)
+    hear(receiver, first, 800, 1, 100.0)
+    hear(receiver, second, 928, 1, 101.0)
+    receiver._handle_video(video, record(4800, SLICE), False, 104.0)
+    hear(receiver, second, 4800, 1, 104.0)
+    assert sounds == [0, 4000]
+
+
+def test_sound_goes_on_when_only_the_video_reconnects(receiver, sounds):
+    source = KcpReceiver()
+    receiver._handle_video(KcpReceiver(), record(800, IDR), False, 100.0)
+    hear(receiver, source, 800, 1, 100.0)
+    video = KcpReceiver()
+    receiver._handle_video(video, record(5800, IDR), False, 105.0)
+    hear(receiver, source, 5800, 1, 105.0)
+    receiver._handle_video(video, record(8900, SLICE), False, 108.1)
+    hear(receiver, source, 8900, 1, 108.1)
+    assert sounds == [0, 8100]

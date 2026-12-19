@@ -13,6 +13,7 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 
 from .coordinator import AiwitCoordinator
 from .live import RTSP_PATH, VISITOR_WAKEUPS, LiveView
+from .local.media import UnknownAudioReport, VideoTimeline
 from .local.rtsp import RtspServer
 from .relay import RelayViewer
 
@@ -40,13 +41,15 @@ class CloudLive(LiveView):
         self._coordinator = coordinator
         self._udid = udid
         self._relay: RelayViewer | None = None
+        self._timeline = VideoTimeline()
+        self._unknown_audio = UnknownAudioReport()
         self._relay_lock = asyncio.Lock()
         self._woken_at = float("-inf")
         self._unsub_wake: CALLBACK_TYPE | None = None
         self._unsubs: list[CALLBACK_TYPE] = []
         self._unsub_ping: CALLBACK_TYPE | None = None
         self._rtsp = RtspServer(
-            self.hub, port=0, path=RTSP_PATH, on_demand=self.request_wake
+            self.hub, port=0, path=RTSP_PATH, on_demand=self.request_wake, audio=True
         )
 
     async def async_start(self) -> None:
@@ -95,8 +98,9 @@ class CloudLive(LiveView):
         """Join the session that answers a wake, or that a visitor started."""
         wakeup_type = session.get("wakeup_type")
         is_visitor = (wakeup_type or "").upper() in VISITOR_WAKEUPS
-        watched = bool(self.hub.viewer_count or self.has_waiting_viewer())
-        if self._in_session or not (self._unsub_wake or (is_visitor and watched)):
+        if self._in_session or not (
+            self._unsub_wake or (is_visitor and self._is_watched)
+        ):
             return
         self._cancel_wake_timeout()
         self._client.live_devices.add(self._udid)
@@ -111,24 +115,32 @@ class CloudLive(LiveView):
                 relay = RelayViewer(
                     host=session["ip"],
                     video_port=int(session["video_port"]),
+                    audio_port=session.get("audio_port"),
                     speak_port=int(session["speak_port"]),
                     pk=session["pk"].encode("ascii"),
                     app_udid=self._client.udid,
                     camera_udid=self._udid,
                     socket_key=self._client.socket_key,
+                    timeline=self._timeline,
+                    unknown_audio=self._unknown_audio,
                     on_video=self._on_video,
+                    on_audio=self.hub.push_audio,
                 )
                 await relay.start()
-            except (KeyError, ValueError, OSError) as err:
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as err:
                 _LOGGER.warning("Cannot open the video relay: %s", type(err).__name__)
                 relay = None
             self._relay = relay
+            if not self._in_session:
+                return
+            if relay:
+                self.hub.expect_audio(relay.receives_audio)
+                self._unsub_ping = async_track_time_interval(
+                    self._hass, self._async_ping, PING_INTERVAL
+                )
         if relay is None:
             self._end_session()
             return
-        self._unsub_ping = async_track_time_interval(
-            self._hass, self._async_ping, PING_INTERVAL
-        )
         await self._hass.async_add_executor_job(self._client.ping_device, self._udid)
 
     async def _async_ping(self, _now: datetime) -> None:
@@ -147,10 +159,10 @@ class CloudLive(LiveView):
         """Leave the relay and tell the cloud that nobody watches."""
         self._in_session = False
         self._cancel_wake_timeout()
-        if self._unsub_ping:
-            self._unsub_ping()
-            self._unsub_ping = None
         async with self._relay_lock:
+            if self._unsub_ping:
+                self._unsub_ping()
+                self._unsub_ping = None
             relay, self._relay = self._relay, None
             if relay:
                 await relay.stop()

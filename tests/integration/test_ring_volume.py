@@ -55,7 +55,7 @@ async def until(condition) -> None:
 async def cloud_client(hass) -> AiwitClient:
     entry = make_entry()
     await setup(hass, entry)
-    client = hass.data[DOMAIN][entry.entry_id]["client"]
+    client = entry.runtime_data.client
     client._sock = object()
     client.sent = []
     client._send = client.sent.append
@@ -80,7 +80,9 @@ def echo(value: int) -> dict:
 async def test_slider_has_the_range_of_the_app(hass, cloud_client) -> None:
     shown = attributes(hass)
     assert (shown["min"], shown["max"], shown["step"], shown["mode"]) == (0, 100, 1, "slider")
-    assert state(hass, "sensor", "ring_volume") == "56"
+    assert state(hass, "number", "ring_volume_setting") == "56"
+    assert shown["reported_volume"] == 56
+    assert "pending" not in shown
 
 
 async def test_cloud_change_waits_for_the_echo(hass, cloud_client, rest) -> None:
@@ -104,7 +106,7 @@ async def test_cloud_change_waits_for_the_echo(hass, cloud_client, rest) -> None
     await call
     await settle(hass)
     assert state(hass, "number", KEY) == "40"
-    assert state(hass, "sensor", "ring_volume") == "40"
+    assert state(hass, "number", "ring_volume_setting") == "40"
     rest.assert_called_once_with(UID, {"ring_volume": 40})
 
 
@@ -208,8 +210,13 @@ async def test_local_change_waits_for_the_next_registration(hass, control) -> No
     await change(hass, 40)
     assert control.volumes == []
     assert control.wakes == 0
-    assert state(hass, "number", KEY) == "56"
-    assert attributes(hass)["pending_volume"] == 40
+    assert state(hass, "number", KEY) == "40"
+    assert (attributes(hass)["pending"], attributes(hass)["pending_volume"]) == (True, 40)
+    assert attributes(hass)["reported_volume"] == 56
+    entity = hass.data["entity_components"]["number"].get_entity(
+        er.async_get(hass).async_get_entity_id("number", DOMAIN, f"{UID}_{KEY}")
+    )
+    assert entity.extra_restore_state_data.native_value == 56
 
     control.connected = True
     control.kwargs["on_hello"](fakes.CameraHello(UID, "PIR"))
@@ -217,7 +224,8 @@ async def test_local_change_waits_for_the_next_registration(hass, control) -> No
     control.kwargs["on_property_set"](UID, {"ring_volume": 40}, True)
     await settle(hass)
     assert state(hass, "number", KEY) == "40"
-    assert attributes(hass)["pending_volume"] is None
+    assert (attributes(hass)["pending"], attributes(hass)["pending_volume"]) == (False, None)
+    assert attributes(hass)["reported_volume"] == 40
     assert async_get_persistent_notifications(hass) == {}
 
 
@@ -227,4 +235,8 @@ async def test_failed_pending_change_is_reported(hass, control, short_timeout) -
     control.kwargs["on_hello"](fakes.CameraHello(UID, "PIR"))
     await until(lambda: control.volumes == [40])
     await until(lambda: async_get_persistent_notifications(hass))
+    (notification,) = async_get_persistent_notifications(hass).values()
+    assert notification["message"] == (
+        "The camera did not confirm the new ring volume. Requested value: 40."
+    )
     assert state(hass, "number", KEY) == "56"
