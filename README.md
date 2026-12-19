@@ -86,7 +86,7 @@ camera like this:
 - If the camera refuses the change or does not confirm it, the entities go back to the old value and a
   notification tells you.
 - A restart of Home Assistant discards a waiting change.
-- This has only been tested with a camera emulator.
+- Waking the camera for a change has only been tested with a camera emulator.
 
 ### SD card
 
@@ -195,8 +195,7 @@ talk-back is not supported.
   [Live view and battery](#live-view-and-battery) apply here too.
 - The stream is only reachable from Home Assistant itself.
 - The sound comes from the audio port of the relay, as AAC-LC (8 kHz, mono) that is encrypted with
-  the key of the session like the video. Silence fills its pauses. This is tested with recordings of
-  a camera and a relay emulator, not yet with the real relay: please report your results.
+  the key of the session like the video. Silence fills its pauses.
 - Video that the vendor's relay loses on the way shows as a short freeze until the next key
   frame.
 - The battery level arrives only from an awake camera: after a start of Home Assistant, after
@@ -437,11 +436,17 @@ The doorbell runs on battery and sleeps between events.
 
 Tested on one real camera: DBV5, firmware 3.5.5, SoC Grain Media GM1355-Q2.
 
-- **Works**: live view (sessions of up to two minutes without a break or a decoding error),
-  ring, motion, changing the ring volume, waking the camera and sending it back to sleep.
-- **Works**: the upload of event pictures.
-- **Not yet confirmed**: changing the motion detection from Home Assistant, sound in the live view, the extra wake for a picture, a busy port 80, the reverse proxy, and
-  ending a session after 20 s without video. They work against a camera emulator. Please report
+- **Works**, with DNS records on the router: live view with sound (sessions of up to two minutes
+  without a break or a decoding error), ring, motion, changing the ring volume, the motion reaction
+  delay and turning the motion detection off, the SD card sensors, waking the camera and sending it
+  back to sleep, also when Home Assistant stops.
+- **Works**: event pictures, by upload and by the extra wake, and the media key derived from the UID.
+- **Works** in cloud mode: live view with sound, changing the ring volume.
+- **Not yet confirmed**: a busy port 80, the reverse proxy, ending a session after 20 s without
+  video, waking a sleeping camera to apply a setting, and the *Format SD card* button. They work
+  against a camera emulator.
+- **Not yet confirmed** either: the built-in DNS server, the watch limit, the notification blueprint
+  on a phone, Home Assistant 2025.4 itself, and other models and firmware versions. Please report
   your results.
 - **Open question**: the camera also contacts `119.29.29.29`, a public DNS-over-HTTP service.
   Whether it uses it to find the vendor server instead of your DNS record is not known. If
